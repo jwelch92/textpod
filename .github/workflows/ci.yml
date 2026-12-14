@@ -35,6 +35,15 @@ jobs:
     - name: Lint
       run: cargo clippy --all-targets --locked -- -D warnings
 
+    # The page's JavaScript isn't compiled, so nothing else would catch a syntax error
+    - name: Check JavaScript syntax
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        sed -n '/<script>/,/<\/script>/p' src/index.html | sed '1d;$d' \
+          | sed 's/{{SHORTCUTS_CONFIG}}/{}/' > "$RUNNER_TEMP/page.js"
+        node --check "$RUNNER_TEMP/page.js"
+        node --check src/sw.js
+
     - name: Build
       run: cargo build --all --locked --verbose
 
