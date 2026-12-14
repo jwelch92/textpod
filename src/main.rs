@@ -24,6 +24,8 @@ use tokio::spawn;
 use tower_http::services::ServeDir;
 use tracing::{error, info};
 
+mod sync;
+
 const INDEX_HTML: &str = include_str!("index.html");
 const FAVICON_SVG: &[u8] = include_bytes!("favicon.svg");
 const SW_JS: &str = include_str!("sw.js");
@@ -44,9 +46,12 @@ struct Args {
     /// Save notes in FILE
     #[arg(short = 'f', long, value_name = "FILE", default_value = "notes.md")]
     notes_file: PathBuf,
+    /// Keep notes in sync with the textpod server at URL, e.g. https://textpod.example.ts.net
+    #[arg(long, value_name = "URL")]
+    sync: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Note {
     id: String,
     timestamp: String,
@@ -137,6 +142,20 @@ async fn main() {
         notes,
         notes_file: args.notes_file,
     };
+
+    if let Some(url) = args.sync {
+        let url = url.trim_end_matches('/').to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            error!("--sync needs an http:// or https:// URL, got {url}");
+            process::exit(1);
+        }
+        // ureq is built without a default crypto provider (see Cargo.toml). ring lacks
+        // post-quantum key exchange, hence the deprecation; over a tailnet, WireGuard already
+        // wraps this traffic. Switch to aws-lc-rs once the Windows cross-build can take it.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        spawn(sync::run(state.clone(), url));
+    }
 
     let app = Router::new()
         .route("/", get(index))
@@ -279,7 +298,7 @@ fn note_block(note: &Note) -> String {
 }
 
 /// Rewrites the whole notes file via a temp file + rename, so a crash mid-write can't truncate it.
-fn write_notes(file: &PathBuf, notes: &[Note]) -> std::io::Result<()> {
+fn write_notes(file: &std::path::Path, notes: &[Note]) -> std::io::Result<()> {
     let tmp = file.with_extension("md.tmp");
     fs::write(&tmp, notes.iter().map(note_block).collect::<String>())?;
     fs::rename(&tmp, file)
@@ -344,7 +363,8 @@ async fn update_note(
     Json(content): Json<String>,
 ) -> Result<Json<Note>, (StatusCode, String)> {
     // "---" would collide with the note separator in notes.md (same rule as POST /notes)
-    let content = content.replace("---", "<hr>");
+    // Trimmed like parse_notes does, so memory matches what a reload of notes.md gives
+    let content = content.trim().replace("---", "<hr>");
     let mut notes = state.notes.lock().unwrap();
     let mut updated = notes.clone();
     let note = updated
@@ -426,8 +446,8 @@ async fn save_note(
         }
     };
 
-    // Replace "---" with "<hr>" in the content
-    content = content.replace("---", "<hr>");
+    // "---" would collide with the note separator; trimmed like parse_notes does
+    content = content.trim().replace("---", "<hr>");
     let links_to_download: Vec<String> = content
         .split_whitespace()
         .filter(|word| word.starts_with("+http"))

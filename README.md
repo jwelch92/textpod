@@ -63,6 +63,18 @@ Textpod has no login of its own: anyone who can reach that address can read, edi
 
 With Docker, publish the port to localhost only (e.g. `-p 127.0.0.1:8099:3000`) and run `tailscale serve --bg 8099` on the host.
 
+## Sync between machines
+
+Run Textpod on each machine where you want a local copy of your notes, pointed at one shared Textpod server:
+
+```sh
+textpod --sync https://<machine-name>.<tailnet-name>.ts.net
+```
+
+Every 15 seconds the local `notes.md` and the server's are brought into step. Each note's id says which note is which, so edits made in the page and edits made to `notes.md` by hand both sync. If a note changed on both sides, both versions are kept as separate notes. If one side deleted a note the other edited, the edit is kept. The local copy works without the server and catches up when it's back. The last synced state is kept next to `notes.md` in `.notes.md.synced`.
+
+Attachments and saved web pages don't sync yet.
+
 ## Docker
 
 Docker image is available at [Docker Hub](https://hub.docker.com/r/freetonik/textpod).

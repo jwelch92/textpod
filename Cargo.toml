@@ -21,3 +21,6 @@ tracing-subscriber = "0.3.18"
 base64 = "0.22.1"
 toml = "1.0.3"
 serde_json = "1.0.149"
+# ring instead of ureq's default aws-lc-rs: aws-lc-rs needs cmake/NASM to cross-compile the Windows release
+ureq = { version = "3.6.0", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
