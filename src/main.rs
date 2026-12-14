@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tower_http::services::ServeDir;
 use tracing::{error, info};
 
+mod client;
 mod sync;
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -36,7 +37,18 @@ const ICON_PNG: &[u8] = include_bytes!("icon.png");
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
+// Without a command, runs the server. With one, talks to a running server.
 struct Args {
+    #[command(subcommand)]
+    command: Option<client::Command>,
+    /// The server the commands talk to
+    #[arg(
+        long,
+        global = true,
+        env = "TEXTPOD_SERVER",
+        default_value = "http://localhost:3000"
+    )]
+    server: String,
     /// Change to DIR before doing anything
     #[arg(short = 'C', long, value_name = "DIR")]
     base_directory: Option<PathBuf>,
@@ -111,6 +123,20 @@ async fn main() {
 
     let args = Args::parse();
 
+    // ureq is built without a default crypto provider (see Cargo.toml). ring lacks
+    // post-quantum key exchange, hence the deprecation; over a tailnet, WireGuard already
+    // wraps this traffic. Switch to aws-lc-rs once the Windows cross-build can take it.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    if let Some(command) = args.command {
+        if let Err(e) = client::run(command, &args.server) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if let Some(path) = args.base_directory {
         if let Err(e) = env::set_current_dir(&path) {
             error!("could not change directory to {}: {e}", path.display());
@@ -170,11 +196,6 @@ async fn main() {
             error!("--sync needs an http:// or https:// URL, got {url}");
             process::exit(1);
         }
-        // ureq is built without a default crypto provider (see Cargo.toml). ring lacks
-        // post-quantum key exchange, hence the deprecation; over a tailnet, WireGuard already
-        // wraps this traffic. Switch to aws-lc-rs once the Windows cross-build can take it.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         spawn(sync::run(state.clone(), url));
     }
 

@@ -37,6 +37,22 @@ In order to download webpages, you need to have `monolith` installed. `cargo ins
 Run `textpod` in any directory. It will create a `notes.md` file if it doesn't exist. It will create `attachments` directory for file and image attachments.
 Webpages are saved in `attachments/webpages`. You can specify the port with `-p` flag, e.g. `textpod -p 8080` and/or the address with `-l` flag, e.g. `textpod -l 0.0.0.0`.
 
+## Command line
+
+With a command, `textpod` talks to a running Textpod server instead of starting one:
+
+```sh
+textpod list                 # newest first: short id, time, first line
+textpod list milk            # only notes containing "milk"
+textpod show 3f2a            # print a note; any unique start of its id works
+textpod add Buy milk         # add a note from the arguments...
+echo "from a script" | textpod add   # ...or from piped input, or $EDITOR when given neither
+textpod edit 3f2a            # edit in $EDITOR, or replace with piped input
+textpod delete 3f2a
+```
+
+They use the server at `http://localhost:3000` unless you pass `--server <URL>` or set `TEXTPOD_SERVER`, e.g. to your Tailscale address.
+
 ## Configuration
 
 You can customize keyboard shortcuts by placing a `textpod.toml` file in the working directory (alongside `notes.md`). The file is optional — if absent, defaults apply.
