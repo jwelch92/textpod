@@ -14,6 +14,7 @@ Local, web-based note-taking app inspired by "One Big Text File" idea. Short dem
 - Search/filtering when you start typing with `/`
 - Start a link with `+` and Textpod will save a local single-page copy
 - File and image attachments
+- Themes, some of them silly, and your own photo as the background
 - Works offline: the page keeps showing your notes when the server can't be reached, and notes you write, edit or delete offline are sent once it's back (needs HTTPS or `localhost`; see [Tailscale](#remote-access-with-tailscale))
 
 ## Installation
@@ -55,6 +56,12 @@ Tasks are stored next to your notes in `notes.todo.md` (or `<name>.todo.md` with
 ```
 
 The comment is the task's id, which Markdown viewers hide. When you add a line by hand, leave it out and Textpod fills it in. The list is flat: indentation is dropped, and any other line, such as a heading, becomes a task.
+
+## Themes
+
+The **Theme** button picks a color theme and, if you like, a background photo, placed like a desktop background: fill, fit, stretch, center, tile or tile small. Each device keeps its own choice. The photo is stored on the server as an attachment, and removing or replacing it as the background doesn't delete the file.
+
+To add a theme, set the same CSS variables as the others in `src/index.html` and add an `<option>` for it.
 
 ## Command line
 

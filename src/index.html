@@ -25,15 +25,147 @@
             }
         }
 
+        :root {
+            --bg: Canvas;
+            --text: CanvasText;
+            --font: system-ui, -apple-system, sans-serif;
+            /* What's behind the page: a theme can change it, and a photo goes on top */
+            --desktop: var(--bg);
+        }
+
+        /* Themes: to add one, set these variables and add an <option> to #theme */
+        [data-theme="terminal"] {
+            color-scheme: dark;
+            --bg: #000;
+            --text: #3f3;
+            --link: #9f9;
+            --font: monospace;
+            --color-secondary: #1fbf1f;
+            --color-text-secondary: #000;
+            --color-bg-secondary: #031;
+            text-shadow: 0 0 6px #3f38;
+        }
+
+        [data-theme="paper"] {
+            color-scheme: light;
+            --bg: #f4ecd8;
+            --desktop: #d9c9a3;
+            --text: #433422;
+            --link: #8b3a1a;
+            --font: Georgia, serif;
+            --color-secondary: #75603f;
+            --color-text-secondary: #f4ecd8;
+            --color-bg-secondary: #e8dcbe;
+        }
+
+        [data-theme="win95"] {
+            color-scheme: light;
+            --bg: #c0c0c0;
+            --desktop: #008080;
+            --text: #000;
+            --link: #0000c0;
+            --font: "MS Sans Serif", Tahoma, Arial, sans-serif;
+            --color-secondary: #333;
+            --color-text-secondary: #000;
+            --color-bg-secondary: #fff;
+        }
+
+        [data-theme="win95"] :is(body, button) {
+            border: 2px outset #fff;
+        }
+
+        [data-theme="win95"] button {
+            background-color: var(--bg);
+        }
+
+        [data-theme="win95"] button:is(:active, [aria-pressed="true"]) {
+            border-style: inset;
+        }
+
+        [data-theme="vaporwave"] {
+            color-scheme: dark;
+            --bg: #2b1055;
+            --desktop: linear-gradient(#ff71ce, #b967ff, #01cdfe);
+            --text: #fff0ff;
+            --link: #ff9de0;
+            --font: "Trebuchet MS", sans-serif;
+            --color-secondary: #01cdfe;
+            --color-text-secondary: #2b1055;
+            --color-bg-secondary: #47208a;
+        }
+
+        [data-theme="comic"] {
+            color-scheme: light;
+            --bg: #fff89a;
+            --desktop: radial-gradient(#ff4fa3 30%, transparent 32%) 0 0 / 36px 36px #ffd21f;
+            --text: #4b0082;
+            --link: #0050c8;
+            --font: "Comic Sans MS", "Comic Neue", "Chalkboard SE", cursive;
+            --color-secondary: #b0005a;
+            --color-text-secondary: #fff;
+            --color-bg-secondary: #ffd1ec;
+        }
+
+        /* :where() keeps these as weak as plain tag selectors */
+        :where([data-theme]) a {
+            color: var(--link);
+        }
+
+        :where([data-theme]) :is(textarea, input, select) {
+            background-color: var(--color-bg-secondary);
+            color: inherit;
+            border: 1px solid var(--color-secondary);
+            accent-color: var(--color-secondary);
+        }
+
+        [data-theme] ::placeholder {
+            color: inherit;
+            opacity: 0.65;
+        }
+
         html {
             height: 100%;
+            background-color: var(--bg);
+            color: var(--text);
+        }
+
+        /* Its own fixed layer, because iOS ignores background-attachment: fixed */
+        html::before {
+            content: "";
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            background: var(--photo, none), var(--desktop);
         }
 
         body {
-            font-family: system-ui, -apple-system, sans-serif;
-            max-width: 800px;
+            font-family: var(--font);
+            max-width: 840px;
+            min-height: 100dvh;
+            box-sizing: border-box;
             margin: 0 auto;
             padding: 20px;
+            background-color: var(--bg);
+        }
+
+        /* The photo shows through a little, so it's there on phones and in split view too */
+        [data-photo] body {
+            background-color: color-mix(in srgb, var(--bg) 80%, transparent);
+        }
+
+        :root:not([data-photo]) .photoOnly {
+            display: none;
+        }
+
+        #look {
+            background-color: var(--bg);
+            color: var(--text);
+            margin-top: 60px;
+            border: 1px solid var(--color-secondary);
+        }
+
+        #look select {
+            padding: 0.4em;
         }
 
         #editor {
@@ -67,7 +199,7 @@
             margin-bottom: 1em;
         }
 
-        #views button[aria-pressed="false"] {
+        #views button:not([aria-pressed="true"]) {
             background-color: transparent;
             color: var(--color-secondary);
         }
@@ -81,7 +213,6 @@
         body[data-view="split"] {
             max-width: none;
             height: 100dvh;
-            box-sizing: border-box;
             display: flex;
             flex-direction: column;
         }
@@ -246,13 +377,19 @@
         /* Touch screens: iOS zooms into text fields under 16px, and fingers need bigger targets */
         @media (pointer: coarse) {
             #editor,
-            #taskInput {
+            #taskInput,
+            #look select {
                 font-size: 16px;
             }
 
             button {
                 font-size: 1rem;
                 padding: 0.75em 1.5em;
+            }
+
+            /* Narrower, so all four fit in one row on a phone */
+            #views button {
+                padding: 0.75em 0.9em;
             }
 
             /* 44px: Apple's minimum touch target. Less space between notes makes up for it. */
@@ -292,7 +429,28 @@
 
 <body data-view="notes">
 
-    <nav id="views"><button data-view="notes">Notes</button> <button data-view="todo">Todo</button> <button data-view="split">Split</button></nav>
+    <nav id="views"><button data-view="notes">Notes</button> <button data-view="todo">Todo</button> <button data-view="split">Split</button> <button popovertarget="look">Theme</button></nav>
+    <div id="look" popover>
+        <select id="theme" aria-label="Theme">
+            <option value="">Plain</option>
+            <option value="terminal">Terminal</option>
+            <option value="paper">Paper</option>
+            <option value="win95">Windows 95</option>
+            <option value="vaporwave">Vaporwave</option>
+            <option value="comic">Comic</option>
+        </select>
+        <input type="file" id="photoInput" accept="image/*" hidden /><button id="photoButton">Background photo</button>
+        <!-- The values are the CSS that places the photo -->
+        <select id="photoFit" class="photoOnly" aria-label="Photo position">
+            <option value="center / cover no-repeat">Fill</option>
+            <option value="center / contain no-repeat">Fit</option>
+            <option value="center / 100% 100% no-repeat">Stretch</option>
+            <option value="center / auto no-repeat">Center</option>
+            <option value="0 0 / auto repeat">Tile</option>
+            <option value="0 0 / 150px auto repeat">Tile small</option>
+        </select>
+        <button id="removePhotoButton" class="photoOnly">Remove photo</button>
+    </div>
     <main>
     <section id="notesPane">
     <textarea id="editor"
@@ -346,7 +504,7 @@
         let editingTaskId = null; // the same for the task input
 
         // Which view is open and whether done tasks are hidden are remembered per device
-        const viewButtons = document.querySelectorAll('#views button');
+        const viewButtons = document.querySelectorAll('#views [data-view]');
         function showView(view) {
             document.body.dataset.view = view;
             viewButtons.forEach((button) => button.setAttribute('aria-pressed', button.dataset.view === view));
@@ -354,6 +512,53 @@
         }
         viewButtons.forEach((button) => button.addEventListener('click', () => showView(button.dataset.view)));
         showView(localStorage.getItem('textpod-view') || 'notes');
+
+        // The theme and background photo are per device too, like a desktop's. The photo itself
+        // is uploaded as an attachment, which also makes it work offline.
+        const themeSelect = document.getElementById('theme');
+        const photoFit = document.getElementById('photoFit');
+        const photoInput = document.getElementById('photoInput');
+        themeSelect.value = localStorage.getItem('textpod-theme') ?? '';
+        photoFit.value = localStorage.getItem('textpod-photo-fit') ?? photoFit.value;
+
+        function applyLook() {
+            const root = document.documentElement;
+            if (themeSelect.value) {
+                root.dataset.theme = themeSelect.value;
+            } else {
+                delete root.dataset.theme;
+            }
+            const photo = localStorage.getItem('textpod-photo');
+            root.toggleAttribute('data-photo', photo !== null);
+            if (photo !== null) {
+                root.style.setProperty('--photo', `url("${photo}") ${photoFit.value}`);
+            } else {
+                root.style.removeProperty('--photo');
+            }
+        }
+        applyLook();
+
+        themeSelect.addEventListener('change', () => {
+            localStorage.setItem('textpod-theme', themeSelect.value);
+            applyLook();
+        });
+        photoFit.addEventListener('change', () => {
+            localStorage.setItem('textpod-photo-fit', photoFit.value);
+            applyLook();
+        });
+        document.getElementById('photoButton').addEventListener('click', () => photoInput.click());
+        photoInput.addEventListener('change', async () => {
+            const path = await upload(photoInput.files[0]);
+            photoInput.value = '';
+            if (path) {
+                localStorage.setItem('textpod-photo', path.split('/').map(encodeURIComponent).join('/'));
+                applyLook();
+            }
+        });
+        document.getElementById('removePhotoButton').addEventListener('click', () => {
+            localStorage.removeItem('textpod-photo');
+            applyLook();
+        });
 
         hideDone.checked = localStorage.getItem('textpod-hide-done') === 'true';
         hideDone.addEventListener('change', () => localStorage.setItem('textpod-hide-done', hideDone.checked));
@@ -711,28 +916,35 @@
             fileInput.value = ''; // so picking the same file again still fires 'change'
         });
 
+        // uploads a file and returns its path, or null (after telling the user) if that failed
+        async function upload(file) {
+            const formData = new FormData();
+            formData.append('file', file);
+
+            let response;
+            try {
+                response = await fetch('/upload', {
+                    method: 'POST',
+                    body: formData
+                });
+            } catch (err) {
+                alert(`Attaching files needs a connection to the server: ${file.name} was not attached.`);
+                return null;
+            }
+            if (!response.ok) {
+                alert(`The server could not save ${file.name} (${response.status}).`);
+                return null;
+            }
+            return response.json();
+        }
+
         // uploads files and inserts a link to each at the cursor
         async function attachFiles(files) {
             for (const file of files) {
-                const formData = new FormData();
-                formData.append('file', file);
-
-                let response;
-                try {
-                    response = await fetch('/upload', {
-                        method: 'POST',
-                        body: formData
-                    });
-                } catch (err) {
-                    alert(`Attaching files needs a connection to the server: ${file.name} was not attached.`);
+                const path = await upload(file);
+                if (!path) {
                     continue;
                 }
-                if (!response.ok) {
-                    alert(`The server could not save ${file.name} (${response.status}).`);
-                    continue;
-                }
-
-                const path = await response.json();
                 const filename = path.split('/').pop();
 
                 const position = editor.selectionStart;
