@@ -2,7 +2,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{header, StatusCode},
     response::Html,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
@@ -191,6 +191,8 @@ async fn main() {
             get(get_note).put(update_note).delete(delete_note),
         )
         .route("/upload", post(upload_file))
+        .route("/sync/attachments", get(sync::list_attachments_handler))
+        .route("/sync/attachments/*path", put(sync::put_attachment))
         .layer(DefaultBodyLimit::max(CONTENT_LENGTH_LIMIT))
         .nest_service("/attachments", ServeDir::new("attachments"))
         .with_state(state);
@@ -547,39 +549,16 @@ async fn upload_file(mut multipart: Multipart) -> Result<Json<String>, StatusCod
 
         info!("Uploading file: {}", name);
 
-        let original_path = PathBuf::from("attachments").join(&name);
-        let mut counter = 1;
-
-        let original_stem = original_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let original_ext = original_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        // Generate unique filename if already exists
-        let mut path = original_path.clone();
-        while path.exists() {
-            // e.g: file-1.txt
-            let new_name = if original_ext.is_empty() {
-                format!("{}-{}", original_stem, counter)
-            } else {
-                format!("{}-{}.{}", original_stem, counter, original_ext)
-            };
-
-            path = original_path.parent().unwrap().join(new_name);
-            counter += 1;
-        }
-
+        // A new folder per upload keeps the file's own name and can't collide with an
+        // upload made on another device, so sync can treat attachments as never changing.
+        let folder = &new_id()[..16];
+        let dir = PathBuf::from(sync::ATTACHMENTS).join(folder);
+        fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let path = dir.join(&name);
         fs::write(&path, data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         info!("File saved as {}", path.display());
-        return Ok(Json(format!(
-            "/attachments/{}",
-            path.file_name().unwrap().to_str().unwrap()
-        )));
+        return Ok(Json(format!("/attachments/{folder}/{name}")));
     }
 
     error!("Error uploading file");

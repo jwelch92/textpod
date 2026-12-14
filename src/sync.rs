@@ -4,16 +4,22 @@
 //! (kept in a hidden file next to notes.md), the local notes.md, and the server. A side that
 //! changed since the last sync wins; when both changed, neither edit is dropped. notes.md is
 //! read from disk, so edits made to it by hand sync the same way as edits made in the page.
-//! The server needs nothing beyond its normal API.
+//! Attachments sync first, so a note never arrives before the files it links to. They
+//! are files that never change once written (each upload gets its own folder), so a file one
+//! side lacks is simply copied over. Nothing deletes attachments, so neither does sync.
 
 use crate::{new_id, parse_notes, write_notes, AppState, Note, TIMESTAMP_FORMAT};
+use axum::{body::Bytes, extract::Path as UrlPath, http::StatusCode, Json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+
+pub const ATTACHMENTS: &str = "attachments";
 
 const INTERVAL: Duration = Duration::from_secs(15);
 
@@ -62,6 +68,8 @@ fn sync_once(
     remote: &str,
     base_file: &Path,
 ) -> Result<Option<String>, Error> {
+    let attachments = sync_attachments(agent, remote)?;
+
     let local_text = {
         let mut notes = state.notes.lock().unwrap();
         let text = fs::read_to_string(&state.notes_file).unwrap_or_default();
@@ -93,7 +101,8 @@ fn sync_once(
 
     let mut notes = state.notes.lock().unwrap();
     if fs::read_to_string(&state.notes_file).unwrap_or_default() != local_text {
-        return Ok(None); // notes.md changed during this round; the next round picks that up
+        // notes.md changed during this round; the next round picks that up
+        return Ok((attachments > 0).then(|| format!("copied {attachments} attachment(s)")));
     }
     let pulled = plan.merged.len() != local.len()
         || plan
@@ -105,21 +114,151 @@ fn sync_once(
     write_notes(base_file, &plan.merged)?;
     *notes = plan.merged;
 
-    Ok((pulled || !plan.push.is_empty()).then(|| {
-        format!(
-            "sent {} change(s){}{}",
-            plan.push.len(),
-            if pulled { ", updated local notes" } else { "" },
-            if plan.conflicts > 0 {
-                format!(
-                    ", kept {} conflicting edit(s) as separate notes",
-                    plan.conflicts
-                )
-            } else {
-                String::new()
+    Ok(
+        (pulled || !plan.push.is_empty() || attachments > 0).then(|| {
+            format!(
+                "copied {attachments} attachment(s), sent {} change(s){}{}",
+                plan.push.len(),
+                if pulled { ", updated local notes" } else { "" },
+                if plan.conflicts > 0 {
+                    format!(
+                        ", kept {} conflicting edit(s) as separate notes",
+                        plan.conflicts
+                    )
+                } else {
+                    String::new()
+                }
+            )
+        }),
+    )
+}
+
+/// Copies attachments each side lacks to the other. Returns how many were copied.
+fn sync_attachments(agent: &ureq::Agent, remote: &str) -> Result<usize, Error> {
+    let theirs: HashSet<String> = agent
+        .get(format!("{remote}/sync/attachments"))
+        .call()?
+        .body_mut()
+        .read_json::<Vec<String>>()?
+        .into_iter()
+        .collect();
+    let ours: HashSet<String> = list_attachments()?.into_iter().collect();
+
+    let mut copied = 0;
+    for rel in theirs.difference(&ours) {
+        let Some(path) = attachment_path(rel) else {
+            warn!("Skipping attachment with an unsafe path from the server: {rel:?}");
+            continue;
+        };
+        let response = agent
+            .get(format!("{remote}/attachments/{}", encode_path(rel)))
+            .call()?;
+        let mut body = response.into_body().into_reader();
+        write_new_file(&path, |file| io::copy(&mut body, file).map(|_| ()))?;
+        copied += 1;
+    }
+    for rel in ours.difference(&theirs) {
+        let path = attachment_path(rel).ok_or("unsafe local attachment path")?;
+        agent
+            .put(format!("{remote}/sync/attachments/{}", encode_path(rel)))
+            .send(fs::File::open(path)?)?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+// GET /sync/attachments: every attachment's path, relative to attachments/
+pub async fn list_attachments_handler() -> Result<Json<Vec<String>>, StatusCode> {
+    list_attachments().map(Json).map_err(|e| {
+        error!("could not list attachments: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+// PUT /sync/attachments/*path: stores a file another textpod has; never replaces one
+pub async fn put_attachment(UrlPath(rel): UrlPath<String>, body: Bytes) -> StatusCode {
+    let Some(path) = attachment_path(&rel) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if path.exists() {
+        return StatusCode::OK; // same path, same file: already here
+    }
+    match write_new_file(&path, |file| file.write_all(&body)) {
+        Ok(()) => StatusCode::CREATED,
+        Err(e) => {
+            error!("could not save attachment {rel}: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+/// Paths of all files under attachments/, `/`-separated. Skips unfinished writes and symlinks.
+fn list_attachments() -> io::Result<Vec<String>> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue; // not UTF-8: can't be named in a URL reliably
+            };
+            let kind = entry.file_type()?;
+            if kind.is_symlink() || (name.starts_with('.') && name.ends_with(".part")) {
+                continue;
             }
-        )
-    }))
+            let rel = format!("{prefix}{name}");
+            if kind.is_dir() {
+                walk(&entry.path(), &format!("{rel}/"), out)?;
+            } else {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    match walk(Path::new(ATTACHMENTS), "", &mut out) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// attachments/<rel>, or None if `rel` could point anywhere else (`..`, absolute, `C:`).
+/// Paths come from the network, in both directions.
+fn attachment_path(rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    let only_names = rel_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)));
+    // `\` and `:` are separators or drive prefixes on Windows, even if this machine isn't
+    (only_names && !rel.is_empty() && !rel.contains(['\\', ':']))
+        .then(|| Path::new(ATTACHMENTS).join(rel_path))
+}
+
+/// Writes via a temp file + rename, so a half-copied attachment is never listed or served.
+fn write_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.part", &new_id()[..8]));
+    let mut file = fs::File::create(&tmp)?;
+    if let Err(e) = write(&mut file).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Percent-encodes a `/`-separated path for a URL
+fn encode_path(rel: &str) -> String {
+    rel.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -309,6 +448,29 @@ mod tests {
         assert_ne!(merged[3].0, "both");
         assert_eq!(plan.conflicts, 1);
         assert_eq!(plan.push.len(), 2); // recreate del-there, create the conflict copy
+    }
+
+    #[test]
+    fn attachment_paths_stay_inside_attachments() {
+        assert_eq!(
+            attachment_path("ab12/photo.png"),
+            Some(PathBuf::from("attachments/ab12/photo.png"))
+        );
+        for bad in [
+            "",
+            "../x",
+            "a/../../x",
+            "/etc/passwd",
+            "a\\..\\x",
+            "C:x",
+            "a//b/./c/..",
+        ] {
+            assert_eq!(attachment_path(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            encode_path("ab12/my photo#1.png"),
+            "ab12/my%20photo%231.png"
+        );
     }
 
     #[test]
