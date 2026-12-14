@@ -51,7 +51,8 @@
         }
 
         #submitButton,
-        #cancelButton {
+        #cancelButton,
+        #attachButton {
             font-family: monospace;
             padding: 0.4em 1em;
             background-color: var(--color-secondary);
@@ -140,7 +141,8 @@
             }
 
             #submitButton,
-            #cancelButton {
+            #cancelButton,
+            #attachButton {
                 font-size: 1rem;
                 padding: 0.75em 1.5em;
             }
@@ -176,7 +178,7 @@
 
     <textarea id="editor"
         placeholder="{{SAVE_SHORTCUT_DISPLAY}} to save.&#10;Type / to search.&#10;Drag & drop files to attach.&#10;Start links with + to save local copies."></textarea>
-    <div id="submitContainer"><button id="cancelButton" hidden>Cancel</button> <button id="submitButton">Submit</button></div>
+    <div id="submitContainer"><input type="file" id="fileInput" multiple hidden /><button id="attachButton">Attach</button> <button id="cancelButton" hidden>Cancel</button> <button id="submitButton">Submit</button></div>
     <div id="notes"></div>
 
     <script>
@@ -203,6 +205,8 @@
         const notesDiv = document.getElementById('notes');
         const submitButton = document.getElementById('submitButton');
         const cancelButton = document.getElementById('cancelButton');
+        const attachButton = document.getElementById('attachButton');
+        const fileInput = document.getElementById('fileInput');
         let searchTimeout = null;
         let editingId = null; // id of the note loaded into the editor, or null when writing a new note
 
@@ -451,10 +455,20 @@
             e.preventDefault();
         });
 
-        editor.addEventListener('drop', async (e) => {
+        editor.addEventListener('drop', (e) => {
             e.preventDefault();
+            attachFiles(e.dataTransfer.files);
+        });
 
-            const files = e.dataTransfer.files;
+        // The file picker: the only way to attach on phones, which can't drag and drop
+        attachButton.addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', async () => {
+            await attachFiles(fileInput.files);
+            fileInput.value = ''; // so picking the same file again still fires 'change'
+        });
+
+        // uploads files and inserts a link to each at the cursor
+        async function attachFiles(files) {
             for (const file of files) {
                 const formData = new FormData();
                 formData.append('file', file);
@@ -469,28 +483,29 @@
                     alert(`Attaching files needs a connection to the server: ${file.name} was not attached.`);
                     continue;
                 }
+                if (!response.ok) {
+                    alert(`The server could not save ${file.name} (${response.status}).`);
+                    continue;
+                }
 
-                if (response.ok) {
-                    const path = await response.json();
-                    const filename = path.split('/').pop();
+                const path = await response.json();
+                const filename = path.split('/').pop();
 
-                    const position = editor.selectionStart;
-                    const before = editor.value.substring(0, position);
-                    const after = editor.value.substring(position);
+                const position = editor.selectionStart;
+                const before = editor.value.substring(0, position);
+                const after = editor.value.substring(position);
 
-                    // Link path with spaces needs to be wrapped in < >, Commonmark spec apparently handles this
-                    const needsBrackets = path.includes(' ') || filename.includes(' ');
-                    const formattedPath = needsBrackets ? `<${path}>` : path;
+                // Link path with spaces needs to be wrapped in < >, Commonmark spec apparently handles this
+                const needsBrackets = path.includes(' ') || filename.includes(' ');
+                const formattedPath = needsBrackets ? `<${path}>` : path;
 
-                    if (file.type.startsWith('image/')) {
-                        editor.value = `${before}![${filename}](${formattedPath})${after}`;
-                    } else {
-                        editor.value = `${before}[${filename}](${formattedPath})${after}`;
-                    }
+                if (file.type.startsWith('image/')) {
+                    editor.value = `${before}![${filename}](${formattedPath})${after}`;
+                } else {
+                    editor.value = `${before}[${filename}](${formattedPath})${after}`;
                 }
             }
-        });
-
+        }
 
     </script>
 </body>
