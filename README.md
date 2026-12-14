@@ -108,17 +108,19 @@ Or check out `docker-compose.yml`.
 ### Requirements
 The Rust version is pinned in `rust-toolchain.toml`. With [mise](https://mise.jdx.dev), run `mise install`; with plain rustup, `cargo` picks up the pinned version automatically.
 
-Build
+With mise, the common jobs are tasks (`mise tasks` lists them):
 
 ```sh
-cargo build
+mise run dev -C ~/notes   # run the server from source; extra args go to textpod
+mise run check            # everything CI checks: formatting, clippy, JavaScript syntax, tests
+mise run fmt              # format the Rust code
+mise run build            # optimized binary at target/release/textpod
+mise run install          # install textpod to ~/.local/bin
 ```
 
-Run via binary (`target/debug/textpod`) or via cargo:
+The JavaScript check needs `node` on your PATH. mise provides `monolith` only inside this repo; to save web pages from an installed `textpod` elsewhere, run `mise use -g cargo:monolith` once.
 
-```sh
-cargo run
-```
+Without mise, the plain cargo equivalents work: `cargo run`, `cargo test`, `cargo build --release`.
 
 ## Contributing
 

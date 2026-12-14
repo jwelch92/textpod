@@ -4,3 +4,43 @@ idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
 "cargo:monolith" = "latest"
+
+# `mise tasks` lists these; `mise run <name>` runs one.
+[tasks.build]
+description = "Build an optimized binary: target/release/textpod"
+run = "cargo build --release --locked"
+
+[tasks.install]
+description = "Build and install textpod to ~/.local/bin"
+run = "cargo install --path . --locked --root \"$HOME/.local\""
+
+[tasks.dev]
+description = "Run the server from source; extra args go to textpod, e.g. mise run dev -C ~/notes"
+run = "cargo run --locked --"
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked"
+
+[tasks.fmt]
+description = "Format the Rust code"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting, clippy, and the page's JavaScript syntax (as CI does)"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --all-targets --locked -- -D warnings",
+    # Same check as the CI step: the inline script needs the server's placeholder filled in ({% raw %} stops mise reading {{ }} as its own template syntax)
+    """
+    js="${TMPDIR:-/tmp}/textpod-page-$$.js"  # node needs a .js name; mktemp has no portable suffix option
+    sed -n '/<script>/,/<\\/script>/p' src/index.html | sed '1d;$d' | sed 's/{% raw %}{{SHORTCUTS_CONFIG}}{% endraw %}/{}/' > "$js"
+    node --check "$js" && node --check src/sw.js; status=$?
+    rm -f "$js"; exit $status
+    """,
+]
+
+[tasks.check]
+description = "Everything CI checks: lint, then tests"
+depends = ["lint"]
+run = "cargo test --locked"
