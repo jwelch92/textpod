@@ -10,6 +10,7 @@ Local, web-based note-taking app inspired by "One Big Text File" idea. Short dem
 
 - Single page with all notes and a simple entry form (Markdown)
 - All notes are stored in a single `notes.md` file
+- A todo list next to your notes, on its own tab or side by side in a split view
 - Search/filtering when you start typing with `/`
 - Start a link with `+` and Textpod will save a local single-page copy
 - File and image attachments
@@ -41,6 +42,19 @@ If neither is available, `+` links are kept as plain links and the server logs t
 
 Run `textpod` in any directory. It will create a `notes.md` file if it doesn't exist. It will create `attachments` directory for file and image attachments.
 Webpages are saved in `attachments/webpages`. You can specify the port with `-p` flag, e.g. `textpod -p 8080` and/or the address with `-l` flag, e.g. `textpod -l 0.0.0.0`.
+
+## Todo list
+
+The **Todo** tab is a separate list that holds only tasks: add, check off, edit and delete them, and tick **Hide done** to see just what's left. **Split** shows notes and tasks together, each with its own scroll bar. The page remembers your view on each device. Task text can use Markdown, and tasks work offline and sync like notes do.
+
+Tasks are stored next to your notes in `notes.todo.md` (or `<name>.todo.md` with `-f <name>.md`) as an ordinary Markdown task list:
+
+```markdown
+- [ ] Buy milk <!-- #3f2a9c1e... -->
+- [x] Call the bank <!-- #81b0c4d2... -->
+```
+
+The comment is the task's id, which Markdown viewers hide. When you add a line by hand, leave it out and Textpod fills it in. The list is flat: indentation is dropped, and any other line, such as a heading, becomes a task.
 
 ## Command line
 

@@ -1,4 +1,5 @@
-//! `textpod --sync <url>`: keeps this instance's notes.md in step with another textpod server.
+//! `textpod --sync <url>`: keeps this instance's notes.md, and its task list, in step with
+//! another textpod server. Tasks sync exactly as notes do; below, "note" means either.
 //!
 //! Each round compares three versions of every note, by id: the state after the last sync
 //! (kept in a hidden file next to notes.md), the local notes.md, and the server. A side that
@@ -8,7 +9,7 @@
 //! are files that never change once written (each upload gets its own folder), so a file one
 //! side lacks is simply copied over. Nothing deletes attachments, so neither does sync.
 
-use crate::{new_id, parse_notes, write_notes, AppState, Note, TIMESTAMP_FORMAT};
+use crate::{new_id, write_notes, AppState, Note, TIMESTAMP_FORMAT};
 use axum::{
     body::Bytes,
     extract::{Path as UrlPath, State},
@@ -37,8 +38,7 @@ const INTERVAL: Duration = Duration::from_secs(60);
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-pub async fn run(state: AppState, remote: String) {
-    let base_file = base_path(&state.notes_file);
+pub async fn run(state: AppState, tasks: AppState, remote: String) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
@@ -48,17 +48,23 @@ pub async fn run(state: AppState, remote: String) {
     listen_for_remote_changes(remote.clone(), remote_changed.clone());
     let mut local_changes = state.changes.subscribe();
     loop {
-        let (st, rem, base, ag) = (
-            state.clone(),
-            remote.clone(),
-            base_file.clone(),
-            agent.clone(),
-        );
+        let (st, ta, rem, ag) = (state.clone(), tasks.clone(), remote.clone(), agent.clone());
         // ureq is blocking, and the notes lock is a std Mutex: run the whole round off the async threads
-        let round = tokio::task::spawn_blocking(move || sync_once(&st, &ag, &rem, &base));
+        let round = tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            let copied = sync_attachments(&ag, &rem)?;
+            if copied > 0 {
+                st.changed();
+                info!("Synced: copied {copied} attachment(s)");
+            }
+            for list in [&st, &ta] {
+                if let Some(summary) = sync_once(list, &ag, &rem)? {
+                    info!("Synced {}: {summary}", list.list.path());
+                }
+            }
+            Ok(())
+        });
         match round.await {
-            Ok(Ok(Some(summary))) => info!("Synced: {summary}"),
-            Ok(Ok(None)) => {}
+            Ok(Ok(())) => {}
             Ok(Err(e)) => warn!("Sync failed, will retry: {e}"),
             Err(e) => warn!("Sync round panicked: {e}"),
         }
@@ -67,10 +73,12 @@ pub async fn run(state: AppState, remote: String) {
         // What the round itself changed doesn't count.
         local_changes.borrow_and_update();
         let seen = file_stamp(&state.notes_file);
+        let seen_tasks = file_stamp(&tasks.notes_file);
         tokio::select! {
             _ = remote_changed.notified() => {}
             _ = local_changes.changed() => {}
             _ = edited_by_hand(&state.notes_file, seen) => {}
+            _ = edited_by_hand(&tasks.notes_file, seen_tasks) => {}
             _ = tokio::time::sleep(INTERVAL) => {}
         }
     }
@@ -158,60 +166,49 @@ fn base_path(notes_file: &Path) -> PathBuf {
     notes_file.with_file_name(format!(".{name}.synced"))
 }
 
-/// One round. Returns a summary when anything changed.
-fn sync_once(
-    state: &AppState,
-    agent: &ureq::Agent,
-    remote: &str,
-    base_file: &Path,
-) -> Result<Option<String>, Error> {
-    let attachments = sync_attachments(agent, remote)?;
+/// One round for one list. Returns a summary when anything changed.
+fn sync_once(state: &AppState, agent: &ureq::Agent, remote: &str) -> Result<Option<String>, Error> {
+    let list = state.list;
+    let base_file = &base_path(&state.notes_file);
+    let url = &format!("{remote}{}", list.path());
 
     let local_text = {
         let mut notes = state.notes.lock().unwrap();
         let text = fs::read_to_string(&state.notes_file).unwrap_or_default();
-        let (local, assigned_ids) = parse_notes(&text);
+        let (local, assigned_ids) = list.parse(&text);
         if assigned_ids {
             // Save ids given to hand-written notes before sending them, so a retry reuses them
-            write_notes(&state.notes_file, &local)?;
+            write_notes(list, &state.notes_file, &local)?;
             *notes = local;
             fs::read_to_string(&state.notes_file)?
         } else {
             text
         }
     };
-    let (local, _) = parse_notes(&local_text);
+    let (local, _) = list.parse(&local_text);
     let base = fs::read_to_string(base_file)
-        .map(|text| parse_notes(&text).0)
+        .map(|text| list.parse(&text).0)
         .unwrap_or_default();
-    let remote_notes: Vec<Note> = agent
-        .get(format!("{remote}/notes"))
-        .call()?
-        .body_mut()
-        .read_json()?;
+    let remote_notes: Vec<Note> = agent.get(url).call()?.body_mut().read_json()?;
 
     let plan = merge(&base, &local, &remote_notes);
     // Sending is idempotent (ids), so a round that fails halfway is simply redone next time
     for change in &plan.push {
-        send(agent, remote, change)?;
+        send(agent, url, change)?;
     }
 
     let mut notes = state.notes.lock().unwrap();
     if fs::read_to_string(&state.notes_file).unwrap_or_default() != local_text {
         // notes.md changed during this round; the next round picks that up
-        drop(notes);
-        if attachments > 0 {
-            state.changed();
-        }
-        return Ok((attachments > 0).then(|| format!("copied {attachments} attachment(s)")));
+        return Ok(None);
     }
     // Write only what changed: every write counts as a local change and wakes the loop
     let pulled = !same_notes(&plan.merged, &local);
     if pulled {
-        write_notes(&state.notes_file, &plan.merged)?;
+        write_notes(list, &state.notes_file, &plan.merged)?;
     }
     if !same_notes(&plan.merged, &base) {
-        write_notes(base_file, &plan.merged)?;
+        write_notes(list, base_file, &plan.merged)?;
     }
     // Memory can trail notes.md after a hand edit, even when nothing was pulled
     let memory_changed = *notes != plan.merged;
@@ -219,27 +216,26 @@ fn sync_once(
         *notes = plan.merged;
     }
     drop(notes);
-    if memory_changed || attachments > 0 {
+    if memory_changed {
         state.changed();
     }
 
-    Ok(
-        (pulled || !plan.push.is_empty() || attachments > 0).then(|| {
-            format!(
-                "copied {attachments} attachment(s), sent {} change(s){}{}",
-                plan.push.len(),
-                if pulled { ", updated local notes" } else { "" },
-                if plan.conflicts > 0 {
-                    format!(
-                        ", kept {} conflicting edit(s) as separate notes",
-                        plan.conflicts
-                    )
-                } else {
-                    String::new()
-                }
-            )
-        }),
-    )
+    Ok((pulled || !plan.push.is_empty()).then(|| {
+        format!(
+            "sent {} change(s){}{}",
+            plan.push.len(),
+            if pulled {
+                ", updated the local copy"
+            } else {
+                ""
+            },
+            if plan.conflicts > 0 {
+                format!(", kept {} conflicting edit(s) separately", plan.conflicts)
+            } else {
+                String::new()
+            }
+        )
+    }))
 }
 
 fn same_notes(a: &[Note], b: &[Note]) -> bool {
@@ -471,26 +467,24 @@ fn merge(base: &[Note], local: &[Note], remote: &[Note]) -> Plan {
     plan
 }
 
-fn send(agent: &ureq::Agent, remote: &str, change: &Change) -> Result<(), ureq::Error> {
+fn send(agent: &ureq::Agent, url: &str, change: &Change) -> Result<(), ureq::Error> {
     match change {
         Change::Create(note) => {
             // A hand-written header may not be a valid timestamp; let the server stamp it then
             let valid_ts =
                 chrono::NaiveDateTime::parse_from_str(&note.timestamp, TIMESTAMP_FORMAT).is_ok();
-            agent
-                .post(format!("{remote}/notes"))
-                .send_json(serde_json::json!({
-                    "id": note.id,
-                    "content": note.content,
-                    "timestamp": valid_ts.then_some(&note.timestamp),
-                }))?;
+            agent.post(url).send_json(serde_json::json!({
+                "id": note.id,
+                "content": note.content,
+                "timestamp": valid_ts.then_some(&note.timestamp),
+            }))?;
         }
         Change::Update(note) => {
             agent
-                .put(format!("{remote}/notes/{}", note.id))
+                .put(format!("{url}/{}", note.id))
                 .send_json(&note.content)?;
         }
-        Change::Delete(id) => match agent.delete(format!("{remote}/notes/{id}")).call() {
+        Change::Delete(id) => match agent.delete(format!("{url}/{id}")).call() {
             Ok(_) | Err(ureq::Error::StatusCode(404)) => {} // already gone
             Err(e) => return Err(e),
         },

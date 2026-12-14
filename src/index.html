@@ -50,9 +50,7 @@
             text-align: right;
         }
 
-        #submitButton,
-        #cancelButton,
-        #attachButton {
+        button {
             font-family: monospace;
             padding: 0.4em 1em;
             background-color: var(--color-secondary);
@@ -61,7 +59,96 @@
             cursor: pointer;
         }
 
-        #cancelButton[hidden] {
+        button[hidden] {
+            display: none;
+        }
+
+        #views {
+            margin-bottom: 1em;
+        }
+
+        #views button[aria-pressed="false"] {
+            background-color: transparent;
+            color: var(--color-secondary);
+        }
+
+        body[data-view="notes"] #todoPane,
+        body[data-view="todo"] #notesPane {
+            display: none;
+        }
+
+        /* Split view fills the window, and each side scrolls by itself */
+        body[data-view="split"] {
+            max-width: none;
+            height: 100dvh;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+        }
+
+        body[data-view="split"] main {
+            flex: 1;
+            min-height: 0;
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 20px;
+        }
+
+        body[data-view="split"] section {
+            overflow-y: auto;
+        }
+
+        #taskForm {
+            display: flex;
+            gap: 0.3em;
+            margin-bottom: 0.75em;
+        }
+
+        #taskInput {
+            flex: 1;
+            min-width: 0;
+            font-family: monospace;
+            padding: 0.5em 1em;
+        }
+
+        #tasks {
+            list-style: none;
+            padding: 0;
+        }
+
+        .note.task {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 1em;
+            margin-bottom: 0.25em;
+        }
+
+        .note.task label {
+            margin: 0;
+        }
+
+        .task label {
+            display: flex;
+            align-items: baseline;
+            gap: 0.5em;
+            min-width: 0;
+        }
+
+        .task label div > * {
+            margin: 0;
+        }
+
+        .task .noteMetadata {
+            flex: none;
+        }
+
+        .task:has(:checked) label div {
+            color: var(--color-secondary);
+            text-decoration: line-through;
+        }
+
+        #todoPane:has(#hideDone:checked) .task:has(:checked) {
             display: none;
         }
 
@@ -93,11 +180,22 @@
             text-decoration: underline;
         }
 
+        /* Most changes sync at once: only mention the ones that don't, or every click flickers */
+        .unsynced {
+            animation: appear 1s step-end;
+        }
+
+        @keyframes appear {
+            from {
+                visibility: hidden;
+            }
+        }
+
         .note .pending {
             white-space: pre-wrap;
         }
 
-                .note code {
+        .note code {
             padding: 0.25em;
             background-color: var(--color-bg-secondary);
         }
@@ -132,17 +230,22 @@
             body {
                 padding: 12px;
             }
+
+            /* Side by side is too narrow here: stack the two */
+            body[data-view="split"] main {
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: repeat(2, minmax(0, 1fr));
+            }
         }
 
         /* Touch screens: iOS zooms into text fields under 16px, and fingers need bigger targets */
         @media (pointer: coarse) {
-            #editor {
+            #editor,
+            #taskInput {
                 font-size: 16px;
             }
 
-            #submitButton,
-            #cancelButton,
-            #attachButton {
+            button {
                 font-size: 1rem;
                 padding: 0.75em 1.5em;
             }
@@ -161,6 +264,14 @@
             .note {
                 margin-bottom: 0.75em;
             }
+
+            .task label {
+                padding: 0.7em 0;
+            }
+
+            #hideDoneLabel {
+                line-height: 44px;
+            }
         }
 
         .note img,
@@ -174,12 +285,22 @@
     </style>
 </head>
 
-<body>
+<body data-view="notes">
 
+    <nav id="views"><button data-view="notes">Notes</button> <button data-view="todo">Todo</button> <button data-view="split">Split</button></nav>
+    <main>
+    <section id="notesPane">
     <textarea id="editor"
         placeholder="{{SAVE_SHORTCUT_DISPLAY}} to save.&#10;Type / to search.&#10;Drag & drop files to attach.{{SAVE_PAGES_HINT}}"></textarea>
     <div id="submitContainer"><input type="file" id="fileInput" multiple hidden /><button id="attachButton">Attach</button> <button id="cancelButton" hidden>Cancel</button> <button id="submitButton">Submit</button></div>
     <div id="notes"></div>
+    </section>
+    <section id="todoPane">
+    <form id="taskForm"><input id="taskInput" placeholder="Add a task" aria-label="Task" autocomplete="off" /><button id="taskButton">Add</button><button id="cancelTaskButton" type="button" hidden>Cancel</button></form>
+    <label id="hideDoneLabel"><input type="checkbox" id="hideDone" /> Hide done</label>
+    <ul id="tasks"></ul>
+    </section>
+    </main>
 
     <script>
         const SHORTCUTS = {{SHORTCUTS_CONFIG}};
@@ -209,8 +330,27 @@
         const cancelButton = document.getElementById('cancelButton');
         const attachButton = document.getElementById('attachButton');
         const fileInput = document.getElementById('fileInput');
+        const tasksList = document.getElementById('tasks');
+        const taskInput = document.getElementById('taskInput');
+        const taskButton = document.getElementById('taskButton');
+        const cancelTaskButton = document.getElementById('cancelTaskButton');
+        const hideDone = document.getElementById('hideDone');
         let searchTimeout = null;
         let editingId = null; // id of the note loaded into the editor, or null when writing a new note
+        let editingTaskId = null; // the same for the task input
+
+        // Which view is open and whether done tasks are hidden are remembered per device
+        const viewButtons = document.querySelectorAll('#views button');
+        function showView(view) {
+            document.body.dataset.view = view;
+            viewButtons.forEach((button) => button.setAttribute('aria-pressed', button.dataset.view === view));
+            localStorage.setItem('textpod-view', view);
+        }
+        viewButtons.forEach((button) => button.addEventListener('click', () => showView(button.dataset.view)));
+        showView(localStorage.getItem('textpod-view') || 'notes');
+
+        hideDone.checked = localStorage.getItem('textpod-hide-done') === 'true';
+        hideDone.addEventListener('change', () => localStorage.setItem('textpod-hide-done', hideDone.checked));
 
         window.addEventListener('load', () => {
             if ('serviceWorker' in navigator) { // only on https or localhost
@@ -235,10 +375,12 @@
 
         // Every change goes into an outbox first, so it survives being offline or a closed tab,
         // and flush() sends the outbox in order. Each change carries the note's id, so sending
-        // one twice (two tabs, a lost response) is harmless.
+        // one twice (two tabs, a lost response) is harmless. `path` says which list it's for:
+        // '/notes' or '/tasks'.
         // shortcut: localStorage holds ~5 MB of pending text; move to IndexedDB if that's too little.
         const OUTBOX_KEY = 'textpod-outbox';
-        const loadOutbox = () => JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]');
+        // Changes queued before there were tasks have no path; they're all for notes
+        const loadOutbox = () => JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]').map((op) => ({ path: '/notes', ...op }));
         const saveOutbox = (ops) => localStorage.setItem(OUTBOX_KEY, JSON.stringify(ops));
         let flushing = false;
 
@@ -263,7 +405,7 @@
                     if (op.type === 'update' && response.status === 404) {
                         // Deleted elsewhere while edited here: keep the edit as a note again
                         ops = loadOutbox();
-                        ops[0] = { type: 'create', id: op.id, content: op.content, timestamp: localTimestamp() };
+                        ops[0] = { path: op.path, type: 'create', id: op.id, content: op.content, timestamp: localTimestamp() };
                         saveOutbox(ops);
                         continue;
                     }
@@ -285,9 +427,9 @@
         function send(op) {
             const signal = AbortSignal.timeout(10000);
             const json = (body) => ({ signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-            const url = `/notes/${encodeURIComponent(op.id)}`;
+            const url = `${op.path}/${encodeURIComponent(op.id)}`;
             if (op.type === 'create') {
-                return fetch('/notes', { method: 'POST', ...json({ id: op.id, content: op.content, timestamp: op.timestamp }) });
+                return fetch(op.path, { method: 'POST', ...json({ id: op.id, content: op.content, timestamp: op.timestamp }) });
             }
             if (op.type === 'update') {
                 return fetch(url, { method: 'PUT', ...json(op.content) });
@@ -311,18 +453,19 @@
             return div.innerHTML;
         }
 
-        let serverNotes = []; // last list from the server (or the service worker's cached copy)
-        let notes = []; // what's shown: serverNotes with the outbox applied
+        const serverLists = { '/notes': [], '/tasks': [] }; // last from the server (or the service worker's cached copy)
+        let notes = []; // what's shown: the server's list with the outbox applied
+        let tasks = [];
 
         // Shows changes still in the outbox on top of the server's list
-        function applyOutbox(list) {
-            list = list.map((note) => ({ ...note }));
-            for (const op of loadOutbox()) {
+        function applyOutbox(path) {
+            const list = serverLists[path].map((note) => ({ ...note }));
+            for (const op of loadOutbox().filter((op) => op.path === path)) {
                 const i = list.findIndex((note) => note.id === op.id);
                 if (op.type === 'create' && i < 0) {
                     list.push({ id: op.id, timestamp: op.timestamp, content: op.content, pending: true });
                 } else if (op.type === 'update' && i >= 0) {
-                    Object.assign(list[i], { content: op.content, pending: true });
+                    Object.assign(list[i], { content: op.content, html: op.html, pending: true });
                 } else if (op.type === 'delete' && i >= 0) {
                     list.splice(i, 1);
                 }
@@ -330,34 +473,110 @@
             return list;
         }
 
-        // fetches and displays all notes, optionally filtering them based on the query parameter `q`
-        async function displayNotes() {
-            const params = new URLSearchParams(window.location.search);
-            const searchQuery = params.get('q');
+        async function fetchList(path) {
             try {
-                const response = await fetch('/notes');
+                const response = await fetch(path);
                 if (response.ok) {
-                    serverNotes = await response.json();
+                    serverLists[path] = await response.json();
                 }
             } catch (err) {
                 // offline with nothing cached yet: show what we had
             }
-            notes = applyOutbox(serverNotes);
+        }
+
+        // Only the server renders Markdown, so text it hasn't seen yet shows as typed
+        const noteHtml = (note) => note.html ?? `<p class="pending">${escapeHtml(note.content)}</p>`;
+
+        // fetches and displays all tasks and notes, optionally filtering the notes based on the query parameter `q`
+        async function displayNotes() {
+            const params = new URLSearchParams(window.location.search);
+            const searchQuery = params.get('q');
+            await Promise.all([fetchList('/notes'), fetchList('/tasks')]);
+            displayTasks();
+            notes = applyOutbox('/notes');
             notesDiv.innerHTML = notes
                 .filter(note => !searchQuery || note.content.toLowerCase().includes(searchQuery.toLowerCase()))
                 .map(note => `
                 <div class="note">
-                    ${note.pending ? `<p class="pending">${escapeHtml(note.content)}</p>` : note.html}
+                    ${noteHtml(note)}
                     <div class="noteMetadata">
                         <time datetime="${note.timestamp}">${note.timestamp}</time>
-                        ${note.pending ? '(not synced)' : ''}
+                        ${note.pending ? '<span class="unsynced">(not synced)</span>' : ''}
                         [<a href="#" onclick="editNote('${note.id}')">edit</a>]
-                        [<a href="#" onclick="deleteNote('${note.id}')">delete</a>]
+                        [<a href="#" onclick="deleteNote('/notes', '${note.id}')">delete</a>]
                     </div>
                 </div>`)
                 .reverse() // TODO implement user-specified sorting (reverse chronological by default)
                 .join('');
         }
+
+        // A task's content is "[ ] text" or "[x] text"
+        function displayTasks() {
+            tasks = applyOutbox('/tasks');
+            const focused = document.activeElement.id; // redrawing would drop the keyboard's place
+            tasksList.innerHTML = tasks
+                .map(task => `
+                <li class="note task">
+                    <label>
+                        <input type="checkbox" id="task-${task.id}" onchange="toggleTask('${task.id}')" ${task.content.startsWith('[x]') ? 'checked' : ''} />
+                        <div>${noteHtml({ ...task, content: task.content.slice(4) })}</div>
+                    </label>
+                    <div class="noteMetadata">
+                        ${task.pending ? '<span class="unsynced">(not synced)</span>' : ''}
+                        [<a href="#" onclick="editTask('${task.id}')">edit</a>]
+                        [<a href="#" onclick="deleteNote('/tasks', '${task.id}')">delete</a>]
+                    </div>
+                </li>`)
+                .reverse() // newest first, like the notes
+                .join('');
+            if (focused.startsWith('task-')) {
+                document.getElementById(focused)?.focus({ preventScroll: true });
+            }
+        }
+
+        function toggleTask(id) {
+            const { content, html } = tasks.find((task) => task.id === id);
+            const box = content.startsWith('[x]') ? '[ ]' : '[x]';
+            // The text is the same, so its html still holds
+            enqueue({ path: '/tasks', type: 'update', id, content: box + content.slice(3), html });
+            displayTasks();
+        }
+
+        // loads a task into the input so saving replaces its text
+        function editTask(id) {
+            event.preventDefault();
+            editingTaskId = id;
+            taskInput.value = tasks.find((task) => task.id === id).content.slice(4);
+            taskButton.textContent = 'Save edit';
+            cancelTaskButton.hidden = false;
+            taskInput.focus();
+        }
+
+        function stopEditingTask() {
+            editingTaskId = null;
+            taskInput.value = '';
+            taskButton.textContent = 'Add';
+            cancelTaskButton.hidden = true;
+        }
+
+        document.getElementById('taskForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const text = taskInput.value.trim();
+            if (!text) {
+                return;
+            }
+            if (editingTaskId) {
+                // Looked up now: it may have been checked off while the edit was open
+                const box = tasks.find((task) => task.id === editingTaskId)?.content.slice(0, 3) ?? '[ ]';
+                enqueue({ path: '/tasks', type: 'update', id: editingTaskId, content: `${box} ${text}` });
+            } else {
+                enqueue({ path: '/tasks', type: 'create', id: newId(), content: `[ ] ${text}` });
+            }
+            stopEditingTask();
+            displayNotes();
+        });
+        taskInput.addEventListener('keydown', (e) => e.key === 'Escape' && stopEditingTask());
+        cancelTaskButton.addEventListener('click', stopEditingTask);
 
         // queues the editor's text as a new note, or as the new text of the note being edited
         function saveNotes() {
@@ -365,9 +584,9 @@
                 return;
             }
             if (editingId) {
-                enqueue({ type: 'update', id: editingId, content: editor.value });
+                enqueue({ path: '/notes', type: 'update', id: editingId, content: editor.value });
             } else {
-                enqueue({ type: 'create', id: newId(), content: editor.value, timestamp: localTimestamp() });
+                enqueue({ path: '/notes', type: 'create', id: newId(), content: editor.value, timestamp: localTimestamp() });
             }
             stopEditing();
             displayNotes();
@@ -384,7 +603,6 @@
             editor.value = note.content;
             submitButton.textContent = 'Save edit';
             cancelButton.hidden = false;
-            window.scrollTo(0, 0);
             editor.focus();
         }
 
@@ -395,16 +613,19 @@
             cancelButton.hidden = true;
         }
 
-        // deletes the note with the given id
-        function deleteNote(id) {
+        // deletes the note or task with the given id
+        function deleteNote(path, id) {
             event.preventDefault();
-            if (!confirm('Are you sure you want to delete this note?')) {
+            if (!confirm(`Are you sure you want to delete this ${path === '/tasks' ? 'task' : 'note'}?`)) {
                 return;
+            }
+            if (editingTaskId === id) {
+                stopEditingTask();
             }
             if (editingId === id) {
                 stopEditing();
             }
-            enqueue({ type: 'delete', id });
+            enqueue({ path, type: 'delete', id });
             displayNotes();
         }
 

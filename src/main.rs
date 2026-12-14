@@ -74,8 +74,59 @@ struct Note {
     html: String,
 }
 
+/// The two documents. A task is a `Note` in a different file format, so tasks share the
+/// notes' API handlers, offline queue and sync.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    Notes,
+    Tasks,
+}
+
+impl List {
+    /// Where the list's API lives
+    fn path(self) -> &'static str {
+        match self {
+            List::Notes => "/notes",
+            List::Tasks => "/tasks",
+        }
+    }
+
+    fn parse(self, text: &str) -> (Vec<Note>, bool) {
+        match self {
+            List::Notes => parse_notes(text),
+            List::Tasks => parse_tasks(text),
+        }
+    }
+
+    fn block(self, note: &Note) -> String {
+        match self {
+            List::Notes => note_block(note),
+            List::Tasks => format!("- {} <!-- #{} -->\n", note.content, note.id),
+        }
+    }
+
+    /// Content as a reload of the file would give it, so memory and disk always match
+    fn clean(self, content: &str) -> String {
+        match self {
+            // "---" would collide with the note separator in notes.md
+            List::Notes => content.trim().replace("---", "<hr>"),
+            List::Tasks => task_content(content),
+        }
+    }
+
+    fn html(self, content: &str) -> String {
+        match self {
+            List::Notes => md_to_html(content),
+            // Without the "[ ] ": the page draws its own checkbox
+            List::Tasks => md_to_html(&content[4..]),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
+    /// Which document `notes` and `notes_file` hold
+    list: List,
     html: String,
     notes: Arc<Mutex<Vec<Note>>>,
     notes_file: PathBuf,
@@ -263,7 +314,10 @@ async fn main() {
             },
         );
 
-    let notes = Arc::new(Mutex::new(load_notes(&args.notes_file)));
+    let notes = Arc::new(Mutex::new(load_notes(List::Notes, &args.notes_file)));
+    // notes.md -> notes.todo.md, so every notes file has its own
+    let tasks_file = args.notes_file.with_extension("todo.md");
+    let tasks = Arc::new(Mutex::new(load_notes(List::Tasks, &tasks_file)));
 
     // Start from the clock, so a restarted server never repeats a version a client has seen
     let first_version = std::time::SystemTime::now()
@@ -272,12 +326,19 @@ async fn main() {
         .unwrap_or(0);
     let (stop, stopping) = watch::channel(false);
     let state = AppState {
+        list: List::Notes,
         html,
         notes,
         notes_file: args.notes_file,
         changes: Arc::new(watch::channel(first_version).0),
         stopping,
         page_saver,
+    };
+    let tasks_state = AppState {
+        list: List::Tasks,
+        notes: tasks,
+        notes_file: tasks_file,
+        ..state.clone()
     };
     match state.page_saver {
         PageSaver::Unavailable => {
@@ -292,8 +353,16 @@ async fn main() {
             error!("--sync needs an http:// or https:// URL, got {url}");
             process::exit(1);
         }
-        spawn(sync::run(state.clone(), url));
+        spawn(sync::run(state.clone(), tasks_state.clone(), url));
     }
+
+    let task_routes = Router::new()
+        .route("/tasks", get(get_notes).post(save_note))
+        .route(
+            "/tasks/:id",
+            get(get_note).put(update_note).delete(delete_note),
+        )
+        .with_state(tasks_state);
 
     let app = Router::new()
         .route("/", get(index))
@@ -338,7 +407,8 @@ async fn main() {
         .route("/sync/attachments/*path", put(sync::put_attachment))
         .layer(DefaultBodyLimit::max(CONTENT_LENGTH_LIMIT))
         .nest_service("/attachments", ServeDir::new("attachments"))
-        .with_state(state);
+        .with_state(state)
+        .merge(task_routes);
 
     let server_details = format!("{}:{}", args.listen, args.port);
     let addr: SocketAddr = server_details
@@ -383,13 +453,13 @@ async fn shutdown(stop: watch::Sender<bool>) {
 
 /// Loads notes, giving an id to any note that lacks one (e.g. added by hand in an editor)
 /// and saving those ids back so they stay stable across restarts.
-fn load_notes(file: &PathBuf) -> Vec<Note> {
+fn load_notes(list: List, file: &PathBuf) -> Vec<Note> {
     let Ok(content) = fs::read_to_string(file) else {
         return Vec::new();
     };
-    let (notes, assigned_ids) = parse_notes(&content);
+    let (notes, assigned_ids) = list.parse(&content);
     if assigned_ids {
-        match write_notes(file, &notes) {
+        match write_notes(list, file, &notes) {
             Ok(()) => info!("Added ids to notes in {}", file.display()),
             Err(e) => {
                 // Without saved ids they would change on every restart; refuse rather than drift.
@@ -436,6 +506,62 @@ fn parse_notes(content: &str) -> (Vec<Note>, bool) {
     (notes, assigned_ids)
 }
 
+/// Parses notes.todo.md: one Markdown task per line, with its id in a comment that Markdown
+/// viewers hide. Any other line becomes a task too, so nothing typed by hand is lost.
+/// Returns the tasks and whether the file needs saving, as parse_notes does.
+fn parse_tasks(text: &str) -> (Vec<Note>, bool) {
+    // A missing last newline would glue the next added task onto the last line
+    let mut needs_saving = !text.is_empty() && !text.ends_with('\n');
+    let mut seen = std::collections::HashSet::new();
+    let tasks = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let with_id = line
+                .trim_end()
+                .strip_suffix(" -->")
+                .and_then(|line| line.rsplit_once("<!-- #"))
+                .filter(|(_, id)| valid_id(id));
+            let (raw, id) = match with_id {
+                Some((raw, id)) if seen.insert(id.to_string()) => (raw, id.to_string()),
+                // No id yet, or a line copied along with its id
+                other => {
+                    needs_saving = true;
+                    (other.map_or(line, |(raw, _)| raw), new_id())
+                }
+            };
+            let content = task_content(raw);
+            Note {
+                id,
+                timestamp: String::new(),
+                html: List::Tasks.html(&content),
+                content,
+            }
+        })
+        .collect();
+    (tasks, needs_saving)
+}
+
+/// Any text as a one-line task: `[ ] text` or `[x] text`
+fn task_content(raw: &str) -> String {
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line
+        .strip_prefix("- ")
+        .or(line.strip_prefix("* "))
+        .unwrap_or(&line);
+    // The box must stand alone: "[x](https://...)" is a link
+    let after = |mark| {
+        line.strip_prefix(mark)
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let (mark, text) = match (after("[x]").or(after("[X]")), after("[ ]")) {
+        (Some(text), _) => ("[x]", text),
+        (_, Some(text)) => ("[ ]", text),
+        _ => ("[ ]", line),
+    };
+    format!("{mark} {}", text.trim())
+}
+
 fn note_block(note: &Note) -> String {
     format!(
         "{} #{}\n{}\n\n---\n\n",
@@ -443,10 +569,13 @@ fn note_block(note: &Note) -> String {
     )
 }
 
-/// Rewrites the whole notes file via a temp file + rename, so a crash mid-write can't truncate it.
-fn write_notes(file: &std::path::Path, notes: &[Note]) -> std::io::Result<()> {
+/// Rewrites a whole list file via a temp file + rename, so a crash mid-write can't truncate it.
+fn write_notes(list: List, file: &std::path::Path, notes: &[Note]) -> std::io::Result<()> {
     let tmp = file.with_extension("md.tmp");
-    fs::write(&tmp, notes.iter().map(note_block).collect::<String>())?;
+    fs::write(
+        &tmp,
+        notes.iter().map(|n| list.block(n)).collect::<String>(),
+    )?;
     fs::rename(&tmp, file)
 }
 
@@ -508,21 +637,19 @@ async fn update_note(
     Path(id): Path<String>,
     Json(content): Json<String>,
 ) -> Result<Json<Note>, (StatusCode, String)> {
-    // "---" would collide with the note separator in notes.md (same rule as POST /notes)
-    // Trimmed like parse_notes does, so memory matches what a reload of notes.md gives
-    let content = content.trim().replace("---", "<hr>");
+    let content = state.list.clean(&content);
     let mut notes = state.notes.lock().unwrap();
     let mut updated = notes.clone();
     let note = updated
         .iter_mut()
         .find(|n| n.id == id)
         .ok_or_else(|| not_found(&id))?;
-    note.html = md_to_html(&content);
+    note.html = state.list.html(&content);
     note.content = content;
     let note = note.clone();
 
     // Write first so memory never shows an edit that isn't on disk
-    write_notes(&state.notes_file, &updated)
+    write_notes(state.list, &state.notes_file, &updated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *notes = updated;
     drop(notes);
@@ -545,7 +672,7 @@ async fn delete_note(
         return Err(not_found(&id));
     }
 
-    write_notes(&state.notes_file, &remaining)
+    write_notes(state.list, &state.notes_file, &remaining)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *notes = remaining;
     drop(notes);
@@ -596,8 +723,7 @@ async fn save_note(
         }
     };
 
-    // "---" would collide with the note separator; trimmed like parse_notes does
-    content = content.trim().replace("---", "<hr>");
+    content = state.list.clean(&content);
     let links_to_download: Vec<String> = content
         .split_whitespace()
         .filter(|word| word.starts_with("+http"))
@@ -626,8 +752,13 @@ async fn save_note(
         content = content.replace(link, &format!("{} ([local copy](/{}))", url, filepath));
     }
 
-    let timestamp = timestamp.unwrap_or_else(|| Local::now().format(TIMESTAMP_FORMAT).to_string());
-    let html = md_to_html(&content);
+    let timestamp = match state.list {
+        List::Notes => {
+            timestamp.unwrap_or_else(|| Local::now().format(TIMESTAMP_FORMAT).to_string())
+        }
+        List::Tasks => String::new(), // notes.todo.md has no timestamps
+    };
+    let html = state.list.html(&content);
     let note = Note {
         id: id.clone(),
         timestamp: timestamp.clone(),
@@ -646,7 +777,7 @@ async fn save_note(
             .append(true)
             .open(&state.notes_file)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        file.write_all(note_block(&note).as_bytes())
+        file.write_all(state.list.block(&note).as_bytes())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         notes.push(note);
     }
@@ -685,8 +816,8 @@ async fn save_note(
                     &format!("([local copy](/{}))", filepath),
                     "(local copy failed)",
                 );
-                note.html = md_to_html(&note.content);
-                match write_notes(&state.notes_file, &updated) {
+                note.html = state.list.html(&note.content);
+                match write_notes(state.list, &state.notes_file, &updated) {
                     Ok(()) => *notes = updated,
                     Err(e) => error!("could not update notes file: {e}"),
                 }
@@ -807,11 +938,49 @@ mod tests {
         assert_eq!(reloaded[1].content, notes[1].content);
     }
 
+    #[test]
+    fn tasks_round_trip_as_markdown() {
+        let by_hand =
+            "# Groceries\n- [ ] milk\n\n  * [X] eggs  \n- [x](https://a.b) link\n- [ ]\nlast";
+        let (tasks, needs_saving) = parse_tasks(by_hand);
+        assert!(needs_saving);
+        let contents: Vec<_> = tasks.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            [
+                "[ ] # Groceries",
+                "[ ] milk",
+                "[x] eggs",
+                "[ ] [x](https://a.b) link",
+                "[ ] ",
+                "[ ] last"
+            ]
+        );
+
+        let saved: String = tasks.iter().map(|t| List::Tasks.block(t)).collect();
+        let (reloaded, needs_saving) = parse_tasks(&saved);
+        assert!(!needs_saving);
+        assert_eq!(reloaded, tasks);
+
+        // A line copied in an editor, id included, is a new task
+        let (copied, needs_saving) = parse_tasks(&format!("{saved}{saved}"));
+        assert!(needs_saving);
+        let ids: std::collections::HashSet<_> = copied.iter().map(|t| &t.id).collect();
+        assert_eq!(ids.len(), 12);
+        assert_eq!(copied[6].content, "[ ] # Groceries");
+
+        assert_eq!(
+            task_content("two\nlines --- here"),
+            "[ ] two lines --- here"
+        );
+    }
+
     #[tokio::test]
     async fn post_with_client_id_is_idempotent() {
         let dir = env::temp_dir().join(format!("textpod-test-{}", new_id()));
         fs::create_dir_all(&dir).unwrap();
         let state = AppState {
+            list: List::Notes,
             html: String::new(),
             notes: Arc::new(Mutex::new(Vec::new())),
             notes_file: dir.join("notes.md"),
