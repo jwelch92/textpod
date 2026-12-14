@@ -47,6 +47,21 @@ save = "Cmd+Enter"
 
 Supported modifiers: `Ctrl`, `Cmd`, `Alt`, `Shift`. Combine them with `+` and a key name (e.g. `Enter`, `s`). The default save shortcut is `Ctrl+Enter`.
 
+## Remote access with Tailscale
+
+To reach Textpod from your other devices, keep it on its default `127.0.0.1` address and let [Tailscale Serve](https://tailscale.com/kb/1312/serve) put it on your tailnet over HTTPS:
+
+```sh
+textpod -p 3000
+tailscale serve --bg 3000
+```
+
+Textpod is then at `https://<machine-name>.<tailnet-name>.ts.net` from any device on your tailnet. The first run may ask you to enable HTTPS certificates for your tailnet. `tailscale serve status` shows the current setup and `tailscale serve --https=443 off` stops it.
+
+Textpod has no login of its own: anyone who can reach that address can read, edit, and delete your notes. Use [Tailscale access controls](https://tailscale.com/kb/1018/acls) to limit which users and devices can reach the machine. Avoid `tailscale funnel` and `-l 0.0.0.0` unless you mean to expose your notes beyond your tailnet.
+
+With Docker, publish the port to localhost only (e.g. `-p 127.0.0.1:8099:3000`) and run `tailscale serve --bg 8099` on the host.
+
 ## Docker
 
 Docker image is available at [Docker Hub](https://hub.docker.com/r/freetonik/textpod).
