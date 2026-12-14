@@ -47,13 +47,18 @@
             text-align: right;
         }
 
-        #submitButton {
+        #submitButton,
+        #cancelButton {
             font-family: monospace;
             padding: 0.4em 1em;
             background-color: var(--color-secondary);
             color: var(--color-text-secondary);
             border: none;
             cursor: pointer;
+        }
+
+        #cancelButton[hidden] {
+            display: none;
         }
 
         .note> :first-child {
@@ -114,7 +119,7 @@
 
     <textarea id="editor"
         placeholder="{{SAVE_SHORTCUT_DISPLAY}} to save.&#10;Type / to search.&#10;Drag & drop files to attach.&#10;Start links with + to save local copies."></textarea>
-    <div id="submitContainer"><button id="submitButton">Submit</button></div>
+    <div id="submitContainer"><button id="cancelButton" hidden>Cancel</button> <button id="submitButton">Submit</button></div>
     <div id="notes"></div>
 
     <script>
@@ -136,7 +141,9 @@
         const editor = document.getElementById('editor');
         const notesDiv = document.getElementById('notes');
         const submitButton = document.getElementById('submitButton');
+        const cancelButton = document.getElementById('cancelButton');
         let searchTimeout = null;
+        let editingId = null; // id of the note loaded into the editor, or null when writing a new note
 
         window.addEventListener('load', async () => {
             displayNotes();
@@ -156,6 +163,7 @@
                         ${note.html}
                         <div class="noteMetadata">
                             <time datetime="${note.timestamp}">${note.timestamp}</time>
+                            [<a href="#" onclick="editNote('${note.id}')">edit</a>]
                             [<a href="#" onclick="deleteNote('${note.id}')">delete</a>]
                         </div>
                     </div>`)
@@ -164,22 +172,48 @@
             }
         }
 
-        // saves a new note and refreshes the page
+        // saves the editor: a new note, or the note being edited; then refreshes the page
         async function saveNotes() {
             if (!editor.value) {
                 return;
             }
-            const saveResponse = await fetch('/notes', {
-                method: 'POST',
+            const saveResponse = await fetch(editingId ? `/notes/${encodeURIComponent(editingId)}` : '/notes', {
+                method: editingId ? 'PUT' : 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(editor.value)
             });
 
             // TODO more efficient way to do this than reloading all notes every time
             if (saveResponse.ok) {
-                editor.value = '';
+                stopEditing();
                 displayNotes();
+            } else {
+                alert('Failed to save note');
             }
+        }
+
+        // loads a note into the editor so saving replaces it
+        async function editNote(id) {
+            event.preventDefault();
+            const response = await fetch(`/notes/${encodeURIComponent(id)}`);
+            if (!response.ok) {
+                alert('Failed to load note');
+                return;
+            }
+            const note = await response.json();
+            editingId = id;
+            editor.value = note.content;
+            submitButton.textContent = 'Save edit';
+            cancelButton.hidden = false;
+            window.scrollTo(0, 0);
+            editor.focus();
+        }
+
+        function stopEditing() {
+            editingId = null;
+            editor.value = '';
+            submitButton.textContent = 'Submit';
+            cancelButton.hidden = true;
         }
 
         // deletes the note with the given id
@@ -202,6 +236,9 @@
 
         editor.addEventListener('input', async (e) => {
             const text = editor.value;
+            if (editingId) {
+                return;
+            }
             if (text.startsWith('/')) {
                 if (searchTimeout) {
                     clearTimeout(searchTimeout);
@@ -224,15 +261,19 @@
         });
 
         editor.addEventListener('keydown', async (e) => {
-            if (matchShortcut(e, SHORTCUTS.save) && !editor.value.startsWith('/')) {
+            if (matchShortcut(e, SHORTCUTS.save) && (editingId || !editor.value.startsWith('/'))) {
                 e.preventDefault();
                 saveNotes();
+            } else if (e.key === 'Escape' && editingId) {
+                stopEditing();
             }
         });
 
         submitButton.addEventListener('click', async (e) => {
             saveNotes();
         })
+
+        cancelButton.addEventListener('click', stopEditing);
 
         editor.addEventListener('paste', (e) => {
             console.log(e);
