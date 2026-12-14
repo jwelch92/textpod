@@ -11,7 +11,7 @@ description = "Build an optimized binary: target/release/textpod"
 run = "cargo build --release --locked"
 
 [tasks.install]
-description = "Build and install textpod to ~/.local/bin"
+description = "Build and install textpod to ~/.local/bin; add --features monolith to build monolith in"
 run = "cargo install --path . --locked --root \"$HOME/.local\""
 
 [tasks.dev]
@@ -31,6 +31,7 @@ description = "Check formatting, clippy, and the page's JavaScript syntax (as CI
 run = [
     "cargo fmt --all -- --check",
     "cargo clippy --all-targets --locked -- -D warnings",
+    "cargo clippy --all-targets --locked --features monolith -- -D warnings",
     # Same check as the CI step: the inline script needs the server's placeholder filled in ({% raw %} stops mise reading {{ }} as its own template syntax)
     """
     js="${TMPDIR:-/tmp}/textpod-page-$$.js"  # node needs a .js name; mktemp has no portable suffix option

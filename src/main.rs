@@ -83,6 +83,86 @@ struct AppState {
     changes: Arc<watch::Sender<u64>>,
     /// Becomes true at shutdown, so open event streams end instead of holding the server up
     stopping: watch::Receiver<bool>,
+    page_saver: PageSaver,
+}
+
+/// How `+https://...` links get a saved local copy, decided once at startup
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PageSaver {
+    /// monolith compiled in (`--features monolith`)
+    #[cfg(feature = "monolith")]
+    BuiltIn,
+    /// A `monolith` binary on PATH
+    Binary,
+    /// Neither: `+https://...` becomes a plain link
+    Unavailable,
+}
+
+fn detect_page_saver() -> PageSaver {
+    #[cfg(feature = "monolith")]
+    return PageSaver::BuiltIn;
+    // Run it rather than look for it on PATH: a mise shim can be on PATH with no monolith behind it
+    #[allow(unreachable_code)]
+    let works = std::process::Command::new("monolith")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if works {
+        PageSaver::Binary
+    } else {
+        PageSaver::Unavailable
+    }
+}
+
+/// Saves `url` as a single HTML file at `path`
+async fn save_page(saver: PageSaver, url: &str, path: &str) -> Result<(), String> {
+    match saver {
+        #[cfg(feature = "monolith")]
+        PageSaver::BuiltIn => {
+            let (url, path) = (url.to_string(), path.to_string());
+            // monolith's HTTP client blocks
+            tokio::task::spawn_blocking(move || save_page_built_in(&url, &path))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        PageSaver::Binary => {
+            let out = Command::new("monolith")
+                .args([url, "-o", path])
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        }
+        PageSaver::Unavailable => Err("monolith is not available".into()),
+    }
+}
+
+#[cfg(feature = "monolith")]
+fn save_page_built_in(url: &str, path: &str) -> Result<(), String> {
+    use monolith::{
+        core::{create_monolithic_document, MonolithOptions},
+        session::Session,
+    };
+    // The same defaults the monolith command uses
+    let options = MonolithOptions {
+        silent: true,
+        timeout: 120,
+        threads: 30,
+        user_agent: Some(
+            "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0".into(),
+        ),
+        ..Default::default()
+    };
+    let (html, _title) =
+        create_monolithic_document(Session::new(None, None, options), url.to_string())
+            .map_err(|e| e.to_string())?;
+    fs::write(path, html).map_err(|e| e.to_string())
 }
 
 impl AppState {
@@ -166,13 +246,22 @@ async fn main() {
     let favicon = Base64Display::new(FAVICON_SVG, &STANDARD);
     let shortcuts_json =
         serde_json::to_string(&config.shortcuts).expect("failed to serialize shortcuts config");
+    let page_saver = detect_page_saver();
     let html = INDEX_HTML
         .replace(
             "{{FAVICON}}",
             format!("data:image/svg+xml;base64,{favicon}").as_str(),
         )
         .replace("{{SHORTCUTS_CONFIG}}", &shortcuts_json)
-        .replace("{{SAVE_SHORTCUT_DISPLAY}}", &config.shortcuts.save);
+        .replace("{{SAVE_SHORTCUT_DISPLAY}}", &config.shortcuts.save)
+        .replace(
+            "{{SAVE_PAGES_HINT}}",
+            if page_saver == PageSaver::Unavailable {
+                ""
+            } else {
+                "&#10;Start links with + to save local copies."
+            },
+        );
 
     let notes = Arc::new(Mutex::new(load_notes(&args.notes_file)));
 
@@ -188,7 +277,14 @@ async fn main() {
         notes_file: args.notes_file,
         changes: Arc::new(watch::channel(first_version).0),
         stopping,
+        page_saver,
     };
+    match state.page_saver {
+        PageSaver::Unavailable => {
+            info!("monolith not found: links starting with + are kept as plain links, not saved")
+        }
+        saver => info!("Saving web pages with monolith ({saver:?})"),
+    }
 
     if let Some(url) = args.sync {
         let url = url.trim_end_matches('/').to_string();
@@ -508,7 +604,20 @@ async fn save_note(
         .map(|s| s.to_string())
         .collect();
 
-    fs::create_dir_all("attachments/webpages").unwrap();
+    let links_to_download = if state.page_saver == PageSaver::Unavailable {
+        // No way to save pages: keep each one as a plain link
+        for link in &links_to_download {
+            content = content.replace(link, &link[1..]);
+        }
+        Vec::new()
+    } else {
+        links_to_download
+    };
+
+    if !links_to_download.is_empty() {
+        fs::create_dir_all("attachments/webpages")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
 
     for link in &links_to_download {
         let url = &link[1..];
@@ -556,19 +665,15 @@ async fn save_note(
                 let partpath = format!("attachments/webpages/.{escaped_filename}.html.part");
 
                 info!("Downloading webpage: {}", url);
-                let result = Command::new("monolith")
-                    .args([url, "-o", &partpath])
-                    .output()
-                    .await;
-
-                if matches!(&result, Ok(out) if out.status.success())
-                    && fs::rename(&partpath, &filepath).is_ok()
-                {
+                let result = save_page(state.page_saver, url, &partpath)
+                    .await
+                    .and_then(|()| fs::rename(&partpath, &filepath).map_err(|e| e.to_string()));
+                if result.is_ok() {
                     state.changed(); // a new attachment for sync to pick up
                     continue;
                 }
                 let _ = fs::remove_file(&partpath);
-                error!("Failed to download webpage: {}", url);
+                error!("Failed to download webpage {url}: {}", result.unwrap_err());
 
                 let mut notes = state.notes.lock().unwrap();
                 let mut updated = notes.clone();
@@ -712,6 +817,7 @@ mod tests {
             notes_file: dir.join("notes.md"),
             changes: Arc::new(watch::channel(0).0),
             stopping: watch::channel(false).1,
+            page_saver: PageSaver::Unavailable,
         };
         let note = |id: &str, ts: Option<&str>| {
             Json(NewNote::WithId {
@@ -732,6 +838,16 @@ mod tests {
         assert_eq!(saved.len(), 1, "a retried send must not duplicate the note");
         assert_eq!(saved[0].id, "abc123");
         assert_eq!(saved[0].timestamp, "2026-01-02 03:04:05");
+
+        // Nothing can save pages here (PageSaver::Unavailable): a + link stays a plain link
+        let plus_link = Json(NewNote::WithId {
+            id: "withlink".into(),
+            content: "read +https://example.com/a later".into(),
+            timestamp: None,
+        });
+        assert!(save_note(State(state.clone()), plus_link).await.is_ok());
+        let (saved, _) = parse_notes(&fs::read_to_string(&state.notes_file).unwrap());
+        assert_eq!(saved[1].content, "read https://example.com/a later");
 
         for (id, ts) in [("../x", None), ("", None), ("ok1", Some("yesterday"))] {
             let result = save_note(State(state.clone()), note(id, ts)).await;

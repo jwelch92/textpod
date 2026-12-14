@@ -177,7 +177,7 @@
 <body>
 
     <textarea id="editor"
-        placeholder="{{SAVE_SHORTCUT_DISPLAY}} to save.&#10;Type / to search.&#10;Drag & drop files to attach.&#10;Start links with + to save local copies."></textarea>
+        placeholder="{{SAVE_SHORTCUT_DISPLAY}} to save.&#10;Type / to search.&#10;Drag & drop files to attach.{{SAVE_PAGES_HINT}}"></textarea>
     <div id="submitContainer"><input type="file" id="fileInput" multiple hidden /><button id="attachButton">Attach</button> <button id="cancelButton" hidden>Cancel</button> <button id="submitButton">Submit</button></div>
     <div id="notes"></div>
 
@@ -200,7 +200,9 @@
         const editor = document.getElementById('editor');
         // Touch screens have no keyboard shortcut or drag and drop: only show the hints that apply
         if (matchMedia('(pointer: coarse)').matches) {
-            editor.placeholder = 'Type / to search.\nStart links with + to save local copies.';
+            editor.placeholder = editor.placeholder.split('\n')
+                .filter((line) => line.startsWith('Type') || line.startsWith('Start'))
+                .join('\n');
         }
         const notesDiv = document.getElementById('notes');
         const submitButton = document.getElementById('submitButton');
