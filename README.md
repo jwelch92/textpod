@@ -13,6 +13,7 @@ Local, web-based note-taking app inspired by "One Big Text File" idea. Short dem
 - Search/filtering when you start typing with `/`
 - Start a link with `+` and Textpod will save a local single-page copy
 - File and image attachments
+- Works offline: the page keeps showing your notes when the server can't be reached, and notes you write, edit or delete offline are sent once it's back (needs HTTPS or `localhost`; see [Tailscale](#remote-access-with-tailscale))
 
 ## Installation
 

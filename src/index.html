@@ -5,6 +5,7 @@
     <title>Textpod</title>
     <meta name="color-scheme" content="light dark" />
     <link rel="shortcut icon" href="{{FAVICON}}" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <style>
         @media (prefers-color-scheme: light) {
             :root {
@@ -89,7 +90,11 @@
             text-decoration: underline;
         }
 
-        .note code {
+        .note .pending {
+            white-space: pre-wrap;
+        }
+
+                .note code {
             padding: 0.25em;
             background-color: var(--color-bg-secondary);
         }
@@ -145,62 +150,163 @@
         let searchTimeout = null;
         let editingId = null; // id of the note loaded into the editor, or null when writing a new note
 
-        window.addEventListener('load', async () => {
-            displayNotes();
+        window.addEventListener('load', () => {
+            if ('serviceWorker' in navigator) { // only on https or localhost
+                navigator.serviceWorker.register('/sw.js');
+            }
+            flush();
         });
+        window.addEventListener('online', flush);
+        // Coming back on the tailnet doesn't always fire 'online', so retry while changes wait
+        setInterval(() => loadOutbox().length && flush(), 30000);
+
+        // Every change goes into an outbox first, so it survives being offline or a closed tab,
+        // and flush() sends the outbox in order. Each change carries the note's id, so sending
+        // one twice (two tabs, a lost response) is harmless.
+        // shortcut: localStorage holds ~5 MB of pending text; move to IndexedDB if that's too little.
+        const OUTBOX_KEY = 'textpod-outbox';
+        const loadOutbox = () => JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]');
+        const saveOutbox = (ops) => localStorage.setItem(OUTBOX_KEY, JSON.stringify(ops));
+        let flushing = false;
+
+        function enqueue(op) {
+            saveOutbox([...loadOutbox(), op]);
+            flush();
+        }
+
+        async function flush() {
+            if (flushing) {
+                return;
+            }
+            flushing = true;
+            try {
+                let ops = loadOutbox();
+                while (ops.length) {
+                    const op = ops[0];
+                    const response = await send(op);
+                    if (response.status >= 500) {
+                        break; // server trouble: keep the change and retry later
+                    }
+                    if (op.type === 'update' && response.status === 404) {
+                        // Deleted elsewhere while edited here: keep the edit as a note again
+                        ops = loadOutbox();
+                        ops[0] = { type: 'create', id: op.id, content: op.content, timestamp: localTimestamp() };
+                        saveOutbox(ops);
+                        continue;
+                    }
+                    if (!response.ok && !(op.type === 'delete' && response.status === 404)) {
+                        alert(`The server rejected a change (${response.status}); it was dropped:\n\n${op.content ?? ''}`);
+                    }
+                    // Re-read: changes queued while this one was in flight sit after it
+                    ops = loadOutbox().slice(1);
+                    saveOutbox(ops);
+                }
+            } catch (err) {
+                // offline or timed out: the outbox keeps everything for the next try
+            } finally {
+                flushing = false;
+            }
+            displayNotes();
+        }
+
+        function send(op) {
+            const signal = AbortSignal.timeout(10000);
+            const json = (body) => ({ signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            const url = `/notes/${encodeURIComponent(op.id)}`;
+            if (op.type === 'create') {
+                return fetch('/notes', { method: 'POST', ...json({ id: op.id, content: op.content, timestamp: op.timestamp }) });
+            }
+            if (op.type === 'update') {
+                return fetch(url, { method: 'PUT', ...json(op.content) });
+            }
+            return fetch(url, { method: 'DELETE', signal });
+        }
+
+        // Same 32-hex-digit form the server uses; getRandomValues works on plain http too
+        function newId() {
+            return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        // "YYYY-MM-DD HH:MM:SS" in local time, the server's timestamp format (sv-SE formats dates that way)
+        function localTimestamp() {
+            return new Date().toLocaleString('sv-SE');
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        let serverNotes = []; // last list from the server (or the service worker's cached copy)
+        let notes = []; // what's shown: serverNotes with the outbox applied
+
+        // Shows changes still in the outbox on top of the server's list
+        function applyOutbox(list) {
+            list = list.map((note) => ({ ...note }));
+            for (const op of loadOutbox()) {
+                const i = list.findIndex((note) => note.id === op.id);
+                if (op.type === 'create' && i < 0) {
+                    list.push({ id: op.id, timestamp: op.timestamp, content: op.content, pending: true });
+                } else if (op.type === 'update' && i >= 0) {
+                    Object.assign(list[i], { content: op.content, pending: true });
+                } else if (op.type === 'delete' && i >= 0) {
+                    list.splice(i, 1);
+                }
+            }
+            return list;
+        }
 
         // fetches and displays all notes, optionally filtering them based on the query parameter `q`
         async function displayNotes() {
             const params = new URLSearchParams(window.location.search);
             const searchQuery = params.get('q');
-            let response = await fetch('/notes');
-            if (response.ok) {
-                const notes = await response.json();
-                notesDiv.innerHTML = notes
-                    .filter(note => !searchQuery || note.content.toLowerCase().includes(searchQuery.toLowerCase()))
-                    .map(note => `
-                    <div class="note">
-                        ${note.html}
-                        <div class="noteMetadata">
-                            <time datetime="${note.timestamp}">${note.timestamp}</time>
-                            [<a href="#" onclick="editNote('${note.id}')">edit</a>]
-                            [<a href="#" onclick="deleteNote('${note.id}')">delete</a>]
-                        </div>
-                    </div>`)
-                    .reverse() // TODO implement user-specified sorting (reverse chronological by default)
-                    .join('');
+            try {
+                const response = await fetch('/notes');
+                if (response.ok) {
+                    serverNotes = await response.json();
+                }
+            } catch (err) {
+                // offline with nothing cached yet: show what we had
             }
+            notes = applyOutbox(serverNotes);
+            notesDiv.innerHTML = notes
+                .filter(note => !searchQuery || note.content.toLowerCase().includes(searchQuery.toLowerCase()))
+                .map(note => `
+                <div class="note">
+                    ${note.pending ? `<p class="pending">${escapeHtml(note.content)}</p>` : note.html}
+                    <div class="noteMetadata">
+                        <time datetime="${note.timestamp}">${note.timestamp}</time>
+                        ${note.pending ? '(not synced)' : ''}
+                        [<a href="#" onclick="editNote('${note.id}')">edit</a>]
+                        [<a href="#" onclick="deleteNote('${note.id}')">delete</a>]
+                    </div>
+                </div>`)
+                .reverse() // TODO implement user-specified sorting (reverse chronological by default)
+                .join('');
         }
 
-        // saves the editor: a new note, or the note being edited; then refreshes the page
-        async function saveNotes() {
+        // queues the editor's text as a new note, or as the new text of the note being edited
+        function saveNotes() {
             if (!editor.value) {
                 return;
             }
-            const saveResponse = await fetch(editingId ? `/notes/${encodeURIComponent(editingId)}` : '/notes', {
-                method: editingId ? 'PUT' : 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(editor.value)
-            });
-
-            // TODO more efficient way to do this than reloading all notes every time
-            if (saveResponse.ok) {
-                stopEditing();
-                displayNotes();
+            if (editingId) {
+                enqueue({ type: 'update', id: editingId, content: editor.value });
             } else {
-                alert('Failed to save note');
+                enqueue({ type: 'create', id: newId(), content: editor.value, timestamp: localTimestamp() });
             }
+            stopEditing();
+            displayNotes();
         }
 
         // loads a note into the editor so saving replaces it
-        async function editNote(id) {
+        function editNote(id) {
             event.preventDefault();
-            const response = await fetch(`/notes/${encodeURIComponent(id)}`);
-            if (!response.ok) {
-                alert('Failed to load note');
+            const note = notes.find((n) => n.id === id);
+            if (!note) {
                 return;
             }
-            const note = await response.json();
             editingId = id;
             editor.value = note.content;
             submitButton.textContent = 'Save edit';
@@ -217,21 +323,16 @@
         }
 
         // deletes the note with the given id
-        async function deleteNote(id) {
+        function deleteNote(id) {
             event.preventDefault();
             if (!confirm('Are you sure you want to delete this note?')) {
                 return;
             }
-
-            deleteResponse = await fetch(`/notes/${encodeURIComponent(id)}`, {
-                method: 'DELETE'
-            });
-
-            if (deleteResponse.ok) {
-                displayNotes();
-            } else {
-                alert('Failed to delete note');
+            if (editingId === id) {
+                stopEditing();
             }
+            enqueue({ type: 'delete', id });
+            displayNotes();
         }
 
         editor.addEventListener('input', async (e) => {
@@ -291,10 +392,16 @@
                 const formData = new FormData();
                 formData.append('file', file);
 
-                const response = await fetch('/upload', {
-                    method: 'POST',
-                    body: formData
-                });
+                let response;
+                try {
+                    response = await fetch('/upload', {
+                        method: 'POST',
+                        body: formData
+                    });
+                } catch (err) {
+                    alert(`Attaching files needs a connection to the server: ${file.name} was not attached.`);
+                    continue;
+                }
 
                 if (response.ok) {
                     const path = await response.json();

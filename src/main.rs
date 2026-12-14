@@ -1,6 +1,6 @@
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::Html,
     routing::{get, post},
     Json, Router,
@@ -26,6 +26,8 @@ use tracing::{error, info};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const FAVICON_SVG: &[u8] = include_bytes!("favicon.svg");
+const SW_JS: &str = include_str!("sw.js");
+const MANIFEST: &str = include_str!("manifest.webmanifest");
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -138,6 +140,32 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(index))
+        // no-cache so browsers pick up a new service worker promptly
+        .route(
+            "/sw.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    SW_JS,
+                )
+            }),
+        )
+        .route(
+            "/manifest.webmanifest",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/manifest+json")],
+                    MANIFEST,
+                )
+            }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG) }),
+        )
         .route("/notes", get(get_notes).post(save_note))
         .route(
             "/notes/:id",
@@ -221,15 +249,11 @@ fn parse_notes(content: &str) -> (Vec<Note>, bool) {
                 None => ("", block.trim()),
             };
             let (timestamp, id) = match header.split_once(" #") {
-                Some((ts, id))
-                    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) =>
-                {
-                    (ts.to_string(), id.to_string())
-                }
+                Some((ts, id)) if valid_id(id) => (ts.to_string(), id.to_string()),
                 _ => {
                     assigned_ids = true;
                     let ts = if header.is_empty() {
-                        Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+                        Local::now().format(TIMESTAMP_FORMAT).to_string()
                     } else {
                         header.to_string()
                     };
@@ -361,12 +385,46 @@ async fn delete_note(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// POST /notes
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NewNote {
+    Plain(String),
+    // Sent by offline-capable clients: a client-made id makes retried sends idempotent,
+    // and the timestamp records when the note was written rather than when it arrived.
+    WithId {
+        id: String,
+        content: String,
+        timestamp: Option<String>,
+    },
+}
+
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+// POST /notes — body is the note text, or {id, content, timestamp?}
 async fn save_note(
     State(state): State<AppState>,
-    Json(content): Json<String>,
+    Json(body): Json<NewNote>,
 ) -> Result<(), StatusCode> {
-    let mut content = content.clone();
+    let (id, mut content, timestamp) = match body {
+        NewNote::Plain(content) => (new_id(), content, None),
+        NewNote::WithId {
+            id,
+            content,
+            timestamp,
+        } => {
+            let bad_timestamp = timestamp.as_deref().is_some_and(|t| {
+                chrono::NaiveDateTime::parse_from_str(t, TIMESTAMP_FORMAT).is_err()
+            });
+            if !valid_id(&id) || bad_timestamp {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            (id, content, timestamp)
+        }
+    };
 
     // Replace "---" with "<hr>" in the content
     content = content.replace("---", "<hr>");
@@ -385,19 +443,21 @@ async fn save_note(
         content = content.replace(link, &format!("{} ([local copy](/{}))", url, filepath));
     }
 
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let html = md_to_html(&content); // Changed to pass a reference
+    let timestamp = timestamp.unwrap_or_else(|| Local::now().format(TIMESTAMP_FORMAT).to_string());
+    let html = md_to_html(&content);
     let note = Note {
-        id: new_id(),
+        id: id.clone(),
         timestamp: timestamp.clone(),
         content,
         html,
     };
-    let id = note.id.clone();
 
     {
         // Hold the lock across the append so a concurrent delete/update rewrite can't interleave
         let mut notes = state.notes.lock().unwrap();
+        if notes.iter().any(|n| n.id == id) {
+            return Ok(()); // a retry of a note that already arrived
+        }
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -575,6 +635,42 @@ mod tests {
         assert_eq!(ids(&reloaded), ids(&notes));
         assert_eq!(reloaded[0].timestamp, notes[0].timestamp);
         assert_eq!(reloaded[1].content, notes[1].content);
+    }
+
+    #[tokio::test]
+    async fn post_with_client_id_is_idempotent() {
+        let dir = env::temp_dir().join(format!("textpod-test-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = AppState {
+            html: String::new(),
+            notes: Arc::new(Mutex::new(Vec::new())),
+            notes_file: dir.join("notes.md"),
+        };
+        let note = |id: &str, ts: Option<&str>| {
+            Json(NewNote::WithId {
+                id: id.into(),
+                content: "written offline".into(),
+                timestamp: ts.map(Into::into),
+            })
+        };
+
+        let ts = Some("2026-01-02 03:04:05");
+        assert!(save_note(State(state.clone()), note("abc123", ts))
+            .await
+            .is_ok());
+        assert!(save_note(State(state.clone()), note("abc123", ts))
+            .await
+            .is_ok());
+        let (saved, _) = parse_notes(&fs::read_to_string(&state.notes_file).unwrap());
+        assert_eq!(saved.len(), 1, "a retried send must not duplicate the note");
+        assert_eq!(saved[0].id, "abc123");
+        assert_eq!(saved[0].timestamp, "2026-01-02 03:04:05");
+
+        for (id, ts) in [("../x", None), ("", None), ("ok1", Some("yesterday"))] {
+            let result = save_note(State(state.clone()), note(id, ts)).await;
+            assert_eq!(result, Err(StatusCode::BAD_REQUEST), "id {id:?} ts {ts:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
