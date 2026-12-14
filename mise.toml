@@ -1,0 +1,3 @@
+# The Rust version is pinned in rust-toolchain.toml, which rustup and CI read too.
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]

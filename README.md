@@ -62,7 +62,7 @@ Or check out `docker-compose.yml`.
 ## Build and run
 
 ### Requirements
-- Rust 1.80+ 
+The Rust version is pinned in `rust-toolchain.toml`. With [mise](https://mise.jdx.dev), run `mise install`; with plain rustup, `cargo` picks up the pinned version automatically.
 
 Build
 

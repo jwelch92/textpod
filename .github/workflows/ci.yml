@@ -32,6 +32,9 @@ jobs:
         rustup component add rustfmt
         cargo fmt --all -- --check
 
+    - name: Lint
+      run: cargo clippy --all-targets --locked -- -D warnings
+
     - name: Build
       run: cargo build --all --locked --verbose
 
