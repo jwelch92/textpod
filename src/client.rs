@@ -1,9 +1,9 @@
-//! `textpod list|show|add|edit|delete`: use a textpod server from the command line.
+//! `textpod list|show|add|edit|delete|todo`: use a textpod server from the command line.
 //!
 //! Everything goes through the server's HTTP API, so it works the same against a server on
 //! the tailnet or a local synced copy, and never disagrees with what a running server holds.
 
-use crate::{new_id, Note};
+use crate::{new_id, List, Note};
 use clap::Subcommand;
 use serde_json::json;
 use std::{
@@ -42,6 +42,41 @@ pub enum Command {
         /// The note's id, or any unique start of it
         id: String,
     },
+    /// Work with the todo list; without a command, list the tasks
+    Todo {
+        #[command(subcommand)]
+        command: Option<TodoCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TodoCommand {
+    /// List tasks, newest first: short id, [ ] or [x], text
+    List,
+    /// Add a task: the arguments are its text; with none, read piped input or open $EDITOR
+    Add { text: Vec<String> },
+    /// Check off a task
+    Done {
+        /// The task's id, or any unique start of it
+        id: String,
+    },
+    /// Uncheck a task
+    Undo {
+        /// The task's id, or any unique start of it
+        id: String,
+    },
+    /// Edit a task's text in $EDITOR, or replace it with piped input
+    Edit {
+        /// The task's id, or any unique start of it
+        id: String,
+    },
+    /// Delete a task
+    Delete {
+        /// The task's id, or any unique start of it
+        id: String,
+    },
+    /// Delete every task that is checked off
+    Clear,
 }
 
 pub fn run(command: Command, server: &str) -> Result<(), Error> {
@@ -52,9 +87,9 @@ pub fn run(command: Command, server: &str) -> Result<(), Error> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let fetch_notes = || -> Result<Vec<Note>, Error> {
+    let fetch = |list: List| -> Result<Vec<Note>, Error> {
         let mut response = agent
-            .get(format!("{server}/notes"))
+            .get(format!("{server}{}", list.path()))
             .call()
             .map_err(|e| match e {
                 ureq::Error::StatusCode(code) => {
@@ -64,11 +99,41 @@ pub fn run(command: Command, server: &str) -> Result<(), Error> {
             })?;
         Ok(response.body_mut().read_json()?)
     };
+    let update = |list: List, id: &str, content: &str| -> Result<(), Error> {
+        agent
+            .put(format!("{server}{}/{id}", list.path()))
+            .send_json(content)?;
+        println!("Updated {}", short_id(id));
+        Ok(())
+    };
+    let delete = |list: List, id: &str| -> Result<(), Error> {
+        agent
+            .delete(format!("{server}{}/{id}", list.path()))
+            .call()?;
+        println!("Deleted {}", short_id(id));
+        Ok(())
+    };
+    let add = |list: List, text: Vec<String>| -> Result<(), Error> {
+        let content = if !text.is_empty() {
+            text.join(" ")
+        } else {
+            typed_or_piped("")?
+        };
+        if content.trim().is_empty() {
+            return Err("nothing to add: the text is empty".into());
+        }
+        let id = new_id();
+        agent
+            .post(format!("{server}{}", list.path()))
+            .send_json(json!({ "id": id, "content": content }))?;
+        println!("Added {}", short_id(&id));
+        Ok(())
+    };
 
     match command {
         Command::List { query } => {
             let query = query.map(|q| q.to_lowercase());
-            for note in fetch_notes()?.iter().rev() {
+            for note in fetch(List::Notes)?.iter().rev() {
                 if query
                     .as_ref()
                     .is_none_or(|q| note.content.to_lowercase().contains(q))
@@ -83,71 +148,100 @@ pub fn run(command: Command, server: &str) -> Result<(), Error> {
             }
         }
         Command::Show { id } => {
-            let notes = fetch_notes()?;
+            let notes = fetch(List::Notes)?;
             println!("{}", find(&notes, &id)?.content);
         }
-        Command::Add { text } => {
-            let content = if !text.is_empty() {
-                text.join(" ")
-            } else if io::stdin().is_terminal() {
-                edit_in_editor("")?
-            } else {
-                read_stdin()?
-            };
-            if content.trim().is_empty() {
-                return Err("nothing to add: the note is empty".into());
-            }
-            let id = new_id();
-            agent
-                .post(format!("{server}/notes"))
-                .send_json(json!({ "id": id, "content": content }))?;
-            println!("Added {}", short_id(&id));
-        }
+        Command::Add { text } => add(List::Notes, text)?,
         Command::Edit { id } => {
-            let notes = fetch_notes()?;
+            let notes = fetch(List::Notes)?;
             let note = find(&notes, &id)?;
-            let content = if io::stdin().is_terminal() {
-                edit_in_editor(&note.content)?
-            } else {
-                read_stdin()?
-            };
-            if content.trim() == note.content.trim() {
-                println!("No changes");
-                return Ok(());
+            if let Some(content) = edited(&note.content)? {
+                update(List::Notes, &note.id, &content)?;
             }
-            if content.trim().is_empty() {
-                return Err("the note would be empty; use `textpod delete` to remove it".into());
-            }
-            agent
-                .put(format!("{server}/notes/{}", note.id))
-                .send_json(&content)?;
-            println!("Updated {}", short_id(&note.id));
         }
         Command::Delete { id } => {
-            let notes = fetch_notes()?;
-            let note = find(&notes, &id)?;
-            agent.delete(format!("{server}/notes/{}", note.id)).call()?;
-            println!("Deleted {}", short_id(&note.id));
+            let notes = fetch(List::Notes)?;
+            delete(List::Notes, &find(&notes, &id)?.id)?;
         }
+        Command::Todo { command } => match command.unwrap_or(TodoCommand::List) {
+            TodoCommand::List => {
+                for task in fetch(List::Tasks)?.iter().rev() {
+                    println!("{}  {}", short_id(&task.id), task.content);
+                }
+            }
+            TodoCommand::Add { text } => add(List::Tasks, text)?,
+            TodoCommand::Done { id } => {
+                let tasks = fetch(List::Tasks)?;
+                let task = find(&tasks, &id)?;
+                update(List::Tasks, &task.id, &format!("[x]{}", &task.content[3..]))?;
+            }
+            TodoCommand::Undo { id } => {
+                let tasks = fetch(List::Tasks)?;
+                let task = find(&tasks, &id)?;
+                update(List::Tasks, &task.id, &format!("[ ]{}", &task.content[3..]))?;
+            }
+            TodoCommand::Edit { id } => {
+                let tasks = fetch(List::Tasks)?;
+                let task = find(&tasks, &id)?;
+                // Only the text: the box keeps its state
+                let (state, text) = task.content.split_at(4);
+                if let Some(text) = edited(text)? {
+                    update(List::Tasks, &task.id, &format!("{state}{text}"))?;
+                }
+            }
+            TodoCommand::Delete { id } => {
+                let tasks = fetch(List::Tasks)?;
+                delete(List::Tasks, &find(&tasks, &id)?.id)?;
+            }
+            TodoCommand::Clear => {
+                for task in fetch(List::Tasks)? {
+                    if task.content.starts_with("[x]") {
+                        delete(List::Tasks, &task.id)?;
+                    }
+                }
+            }
+        },
     }
     Ok(())
+}
+
+/// Text from $EDITOR, starting from `text`, or from piped input when there is some
+fn typed_or_piped(text: &str) -> Result<String, Error> {
+    if io::stdin().is_terminal() {
+        edit_in_editor(text)
+    } else {
+        read_stdin()
+    }
+}
+
+/// The new version of `text`, or None if it was left as it was
+fn edited(text: &str) -> Result<Option<String>, Error> {
+    let new = typed_or_piped(text)?;
+    if new.trim() == text.trim() {
+        println!("No changes");
+        return Ok(None);
+    }
+    if new.trim().is_empty() {
+        return Err("the text would be empty; use `delete` to remove it".into());
+    }
+    Ok(Some(new))
 }
 
 fn short_id(id: &str) -> &str {
     &id[..id.len().min(SHORT_ID)]
 }
 
-/// The note whose id starts with `prefix`, if exactly one does
+/// The note or task whose id starts with `prefix`, if exactly one does
 fn find<'a>(notes: &'a [Note], prefix: &str) -> Result<&'a Note, Error> {
     if prefix.is_empty() {
-        return Err("give a note id (see `textpod list`)".into());
+        return Err("give an id (see `textpod list` or `textpod todo`)".into());
     }
     let matches: Vec<&Note> = notes.iter().filter(|n| n.id.starts_with(prefix)).collect();
     match matches.as_slice() {
         [note] => Ok(note),
-        [] => Err(format!("no note has an id starting with {prefix:?}").into()),
+        [] => Err(format!("nothing has an id starting with {prefix:?}").into()),
         _ => Err(format!(
-            "{prefix:?} matches {} notes; give more of the id: {}",
+            "{prefix:?} matches {} ids; give more of the id: {}",
             matches.len(),
             matches
                 .iter()

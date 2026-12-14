@@ -45,7 +45,7 @@ Webpages are saved in `attachments/webpages`. You can specify the port with `-p`
 
 ## Todo list
 
-The **Todo** tab is a separate list that holds only tasks: add, check off, edit and delete them, and tick **Hide done** to see just what's left. **Split** shows notes and tasks together, each with its own scroll bar. The page remembers your view on each device. Task text can use Markdown, and tasks work offline and sync like notes do.
+The **Todo** tab is a separate list that holds only tasks: add, check off, edit and delete them, and tick **Hide done** to see just what's left. **clear done** deletes every checked task. **Split** shows notes and tasks together, each with its own scroll bar. The page remembers your view on each device. Task text can use Markdown, and tasks work offline and sync like notes do.
 
 Tasks are stored next to your notes in `notes.todo.md` (or `<name>.todo.md` with `-f <name>.md`) as an ordinary Markdown task list:
 
@@ -68,6 +68,13 @@ textpod add Buy milk         # add a note from the arguments...
 echo "from a script" | textpod add   # ...or from piped input, or $EDITOR when given neither
 textpod edit 3f2a            # edit in $EDITOR, or replace with piped input
 textpod delete 3f2a
+
+textpod todo                 # tasks, newest first: short id, [ ] or [x], text
+textpod todo add Buy milk    # like `add`, from arguments, piped input or $EDITOR
+textpod todo done 81b0       # check off; `todo undo` unchecks
+textpod todo edit 81b0       # like `edit`
+textpod todo delete 81b0
+textpod todo clear           # delete every checked task
 ```
 
 They use the server at `http://localhost:3000` unless you pass `--server <URL>` or set `TEXTPOD_SERVER`, e.g. to your Tailscale address.

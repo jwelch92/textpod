@@ -148,6 +148,11 @@
             text-decoration: line-through;
         }
 
+        #clearDone {
+            margin-left: 1em;
+        }
+
+        #todoPane:not(:has(.task :checked)) #clearDone,
         #todoPane:has(#hideDone:checked) .task:has(:checked) {
             display: none;
         }
@@ -165,18 +170,18 @@
             padding-top: 0.25em;
         }
 
-        .note .noteMetadata {
+        .noteMetadata {
             font-size: 0.9em;
             font-family: monospace;
             color: var(--color-secondary);
         }
 
-        .note .noteMetadata a {
+        .noteMetadata a {
             color: var(--color-secondary);
             text-decoration: none;
         }
 
-        .note .noteMetadata a:hover {
+        .noteMetadata a:hover {
             text-decoration: underline;
         }
 
@@ -251,7 +256,7 @@
             }
 
             /* 44px: Apple's minimum touch target. Less space between notes makes up for it. */
-            .note .noteMetadata a {
+            .noteMetadata a {
                 display: inline-block;
                 min-height: 44px;
                 min-width: 44px;
@@ -298,6 +303,7 @@
     <section id="todoPane">
     <form id="taskForm"><input id="taskInput" placeholder="Add a task" aria-label="Task" autocomplete="off" /><button id="taskButton">Add</button><button id="cancelTaskButton" type="button" hidden>Cancel</button></form>
     <label id="hideDoneLabel"><input type="checkbox" id="hideDone" /> Hide done</label>
+    <span id="clearDone" class="noteMetadata">[<a href="#" onclick="clearDone()">clear done</a>]</span>
     <ul id="tasks"></ul>
     </section>
     </main>
@@ -550,6 +556,21 @@
             taskButton.textContent = 'Save edit';
             cancelTaskButton.hidden = false;
             taskInput.focus();
+        }
+
+        function clearDone() {
+            event.preventDefault();
+            const done = tasks.filter((task) => task.content.startsWith('[x]'));
+            if (!confirm(`Are you sure you want to delete ${done.length} done task(s)?`)) {
+                return;
+            }
+            for (const { id } of done) {
+                if (editingTaskId === id) {
+                    stopEditingTask();
+                }
+                enqueue({ path: '/tasks', type: 'delete', id });
+            }
+            displayTasks();
         }
 
         function stopEditingTask() {
