@@ -31,6 +31,8 @@ const INDEX_HTML: &str = include_str!("index.html");
 const FAVICON_SVG: &[u8] = include_bytes!("favicon.svg");
 const SW_JS: &str = include_str!("sw.js");
 const MANIFEST: &str = include_str!("manifest.webmanifest");
+// favicon.svg drawn light on dark at 512px: home-screen icons can't use the SVG's currentColor
+const ICON_PNG: &[u8] = include_bytes!("icon.png");
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -199,6 +201,10 @@ async fn main() {
                     MANIFEST,
                 )
             }),
+        )
+        .route(
+            "/icon.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_PNG) }),
         )
         .route(
             "/favicon.svg",
