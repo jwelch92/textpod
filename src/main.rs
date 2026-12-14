@@ -1,7 +1,7 @@
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::Html,
     routing::{get, post},
     Json, Router,
 };
@@ -23,7 +23,6 @@ use tokio::process::Command;
 use tokio::spawn;
 use tower_http::services::ServeDir;
 use tracing::{error, info};
-use tracing_subscriber;
 
 const INDEX_HTML: &str = include_str!("index.html");
 const FAVICON_SVG: &[u8] = include_bytes!("favicon.svg");
@@ -47,6 +46,7 @@ struct Args {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Note {
+    id: String,
     timestamp: String,
     content: String,
     html: String,
@@ -140,9 +140,9 @@ async fn main() {
         .route("/", get(index))
         .route("/notes", get(get_notes).post(save_note))
         .route(
-            "/notes/:index",
-            get(get_note_by_index).delete(delete_note_by_index),
-        ) // TODO PUT/PATCH
+            "/notes/:id",
+            get(get_note).put(update_note).delete(delete_note),
+        )
         .route("/upload", post(upload_file))
         .layer(DefaultBodyLimit::max(CONTENT_LENGTH_LIMIT))
         .nest_service("/attachments", ServeDir::new("attachments"))
@@ -188,34 +188,101 @@ async fn shutdown() {
     }
 }
 
+/// Loads notes, giving an id to any note that lacks one (e.g. added by hand in an editor)
+/// and saving those ids back so they stay stable across restarts.
 fn load_notes(file: &PathBuf) -> Vec<Note> {
-    if let Ok(content) = fs::read_to_string(file) {
-        content
-            .split("\n\n---\n\n")
-            .filter(|s| !s.trim().is_empty())
-            .map(|block| {
-                let parts: Vec<&str> = block.splitn(2, '\n').collect();
-                let (timestamp, content) = match parts.as_slice() {
-                    [timestamp, content] => {
-                        (timestamp.trim().to_string(), content.trim().to_string())
-                    }
-                    _ => (
-                        Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        block.to_string(),
-                    ),
-                };
-
-                let html = md_to_html(&content);
-                Note {
-                    timestamp,
-                    content: content.to_string(),
-                    html,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let Ok(content) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let (notes, assigned_ids) = parse_notes(&content);
+    if assigned_ids {
+        match write_notes(file, &notes) {
+            Ok(()) => info!("Added ids to notes in {}", file.display()),
+            Err(e) => {
+                // Without saved ids they would change on every restart; refuse rather than drift.
+                error!("could not save note ids to {}: {e}", file.display());
+                process::exit(1);
+            }
+        }
     }
+    notes
+}
+
+/// Parses notes.md. Each note's header line is `<timestamp> #<id>`; a header with
+/// only `<timestamp>` gets a new id. Returns the notes and whether any were given a new id.
+fn parse_notes(content: &str) -> (Vec<Note>, bool) {
+    let mut assigned_ids = false;
+    let notes = content
+        .split("\n\n---\n\n")
+        .filter(|s| !s.trim().is_empty())
+        .map(|block| {
+            let (header, content) = match block.split_once('\n') {
+                Some((header, content)) => (header.trim(), content.trim()),
+                None => ("", block.trim()),
+            };
+            let (timestamp, id) = match header.split_once(" #") {
+                Some((ts, id))
+                    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) =>
+                {
+                    (ts.to_string(), id.to_string())
+                }
+                _ => {
+                    assigned_ids = true;
+                    let ts = if header.is_empty() {
+                        Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+                    } else {
+                        header.to_string()
+                    };
+                    (ts, new_id())
+                }
+            };
+            Note {
+                id,
+                timestamp,
+                content: content.to_string(),
+                html: md_to_html(content),
+            }
+        })
+        .collect();
+    (notes, assigned_ids)
+}
+
+fn note_block(note: &Note) -> String {
+    format!(
+        "{} #{}\n{}\n\n---\n\n",
+        note.timestamp, note.id, note.content
+    )
+}
+
+/// Rewrites the whole notes file via a temp file + rename, so a crash mid-write can't truncate it.
+fn write_notes(file: &PathBuf, notes: &[Note]) -> std::io::Result<()> {
+    let tmp = file.with_extension("md.tmp");
+    fs::write(&tmp, notes.iter().map(note_block).collect::<String>())?;
+    fs::rename(&tmp, file)
+}
+
+/// 128-bit random hex id. Ids must stay unique across devices once sync exists.
+fn new_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    // RandomState is seeded from OS randomness, which avoids adding a `rand`/`uuid` dependency.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let half = |salt: u8| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u64(count);
+        h.write_u8(salt);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 // route / (root)
@@ -229,51 +296,69 @@ async fn get_notes(State(state): State<AppState>) -> Json<Vec<Note>> {
     Json(notes.iter().cloned().collect::<Vec<_>>())
 }
 
-// GET /notes/:index
-async fn get_note_by_index(
-    State(state): State<AppState>,
-    Path(index): Path<usize>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let notes = state.notes.lock().unwrap();
-    if index >= notes.len() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("request for non-existent note #{index}"),
-        ));
-    }
-
-    return Ok(Json(notes.iter().collect::<Vec<_>>()[index].clone()));
+fn not_found(id: &str) -> (StatusCode, String) {
+    (StatusCode::NOT_FOUND, format!("no note with id {id}"))
 }
 
-// DELETE /notes/:index
-async fn delete_note_by_index(
+// GET /notes/:id
+async fn get_note(
     State(state): State<AppState>,
-    Path(index): Path<usize>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let mut notes = state.notes.lock().unwrap();
-    if index >= notes.len() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("request for non-existent note #{index}"),
-        ));
-    }
-
-    notes.remove(index);
-
-    // Update the notes file
-    let content = notes
+    Path(id): Path<String>,
+) -> Result<Json<Note>, (StatusCode, String)> {
+    let notes = state.notes.lock().unwrap();
+    let note = notes
         .iter()
-        .map(|note| format!("{}\n{}\n\n---\n\n", note.timestamp, note.content))
-        .collect::<String>();
+        .find(|n| n.id == id)
+        .ok_or_else(|| not_found(&id))?;
+    Ok(Json(note.clone()))
+}
 
-    if let Err(e) = fs::write(&state.notes_file, content) {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+// PUT /notes/:id — replaces a note's content, keeping its id and creation timestamp
+async fn update_note(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(content): Json<String>,
+) -> Result<Json<Note>, (StatusCode, String)> {
+    // "---" would collide with the note separator in notes.md (same rule as POST /notes)
+    let content = content.replace("---", "<hr>");
+    let mut notes = state.notes.lock().unwrap();
+    let mut updated = notes.clone();
+    let note = updated
+        .iter_mut()
+        .find(|n| n.id == id)
+        .ok_or_else(|| not_found(&id))?;
+    note.html = md_to_html(&content);
+    note.content = content;
+    let note = note.clone();
+
+    // Write first so memory never shows an edit that isn't on disk
+    write_notes(&state.notes_file, &updated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    *notes = updated;
+
+    info!("Note updated: {}", id);
+    Ok(Json(note))
+}
+
+// DELETE /notes/:id
+async fn delete_note(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut notes = state.notes.lock().unwrap();
+    let mut remaining = notes.clone();
+    let before = remaining.len();
+    remaining.retain(|n| n.id != id);
+    if remaining.len() == before {
+        return Err(not_found(&id));
     }
 
-    info!("Note deleted: {}", index);
+    write_notes(&state.notes_file, &remaining)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    *notes = remaining;
 
-    // TODO return the deleted note, maybe?
-    return Ok(StatusCode::NO_CONTENT);
+    info!("Note deleted: {}", id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // POST /notes
@@ -303,74 +388,60 @@ async fn save_note(
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let html = md_to_html(&content); // Changed to pass a reference
     let note = Note {
+        id: new_id(),
         timestamp: timestamp.clone(),
-        content: content.clone(),
+        content,
         html,
     };
+    let id = note.id.clone();
 
-    state.notes.lock().unwrap().push(note);
+    {
+        // Hold the lock across the append so a concurrent delete/update rewrite can't interleave
+        let mut notes = state.notes.lock().unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&state.notes_file)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        file.write_all(note_block(&note).as_bytes())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        notes.push(note);
+    }
 
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&state.notes_file)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    write!(file, "{}\n{}\n\n---\n\n", timestamp, content)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    info!("Note created: {}", timestamp);
+    info!("Note created: {} ({})", timestamp, id);
 
     if !links_to_download.is_empty() {
-        let notes = state.notes.clone();
         spawn(async move {
             for link in links_to_download {
                 let url = &link[1..];
                 let escaped_filename = url_to_safe_filename(url);
                 let filepath = format!("attachments/webpages/{}.html", escaped_filename);
 
+                info!("Downloading webpage: {}", url);
                 let result = Command::new("monolith")
-                    .args(&[url, "-o", &filepath])
+                    .args([url, "-o", &filepath])
                     .output()
                     .await;
 
-                info!("Downloading webpage: {}", url);
+                if matches!(&result, Ok(out) if out.status.success()) {
+                    continue;
+                }
+                error!("Failed to download webpage: {}", url);
 
-                if result.is_err() {
-                    error!("Failed to download webpage: {}", url);
-                    let mut notes_lock = notes.lock().unwrap();
-                    if let Some(last_note) = notes_lock.last_mut() {
-                        let updated_content = last_note.content.replace(
-                            &format!("([local copy](/{}))", filepath),
-                            "(local copy failed)",
-                        );
-                        last_note.content = updated_content.clone();
-                        last_note.html = md_to_html(&updated_content); // Changed to pass a reference here too
-
-                        drop(notes_lock);
-
-                        if let Ok(file_content) = fs::read_to_string(&state.notes_file) {
-                            let notes_lock = notes.lock().unwrap();
-                            let updated_content: Vec<String> = file_content
-                                .split("\n---\n")
-                                .enumerate()
-                                .map(|(i, note_content)| {
-                                    if i == notes_lock.len() - 1 {
-                                        format!("{}\n{}", timestamp, updated_content)
-                                    } else {
-                                        note_content.to_string()
-                                    }
-                                })
-                                .collect();
-                            drop(notes_lock);
-
-                            if let Ok(mut file) = fs::File::create(&state.notes_file) {
-                                for note_content in updated_content {
-                                    writeln!(file, "{}\n---", note_content).ok();
-                                }
-                            }
-                        }
-                    }
+                let mut notes = state.notes.lock().unwrap();
+                let mut updated = notes.clone();
+                // The note may have been deleted while the download ran
+                let Some(note) = updated.iter_mut().find(|n| n.id == id) else {
+                    continue;
+                };
+                note.content = note.content.replace(
+                    &format!("([local copy](/{}))", filepath),
+                    "(local copy failed)",
+                );
+                note.html = md_to_html(&note.content);
+                match write_notes(&state.notes_file, &updated) {
+                    Ok(()) => *notes = updated,
+                    Err(e) => error!("could not update notes file: {e}"),
                 }
             }
         });
@@ -381,9 +452,18 @@ async fn save_note(
 
 // route POST /upload
 async fn upload_file(mut multipart: Multipart) -> Result<Json<String>, StatusCode> {
-    while let Some(field) = multipart.next_field().await.unwrap() {
-        let name = field.file_name().unwrap().to_string();
-        let data = field.bytes().await.unwrap();
+    // Only the first file field is used
+    if let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+    {
+        let name = field
+            .file_name()
+            .and_then(safe_upload_name)
+            .ok_or(StatusCode::BAD_REQUEST)?
+            .to_string();
+        let data = field.bytes().await.map_err(|_| StatusCode::BAD_REQUEST)?;
 
         info!("Uploading file: {}", name);
 
@@ -427,6 +507,18 @@ async fn upload_file(mut multipart: Multipart) -> Result<Json<String>, StatusCod
 }
 
 // UTILS
+
+/// Keeps only the final path component of a client-supplied filename, so an upload
+/// named e.g. `../../.bashrc` can't write outside `attachments/`.
+fn safe_upload_name(name: &str) -> Option<&str> {
+    // `\` and `:` (Windows drive prefix, e.g. `C:x`) count as separators on every OS
+    let base = name.rsplit(['/', '\\', ':']).next()?;
+    match base {
+        "" | "." | ".." => None,
+        _ => Some(base),
+    }
+}
+
 fn md_to_html(markdown: &str) -> String {
     let mut options = Options::default();
     options.extension.strikethrough = true;
@@ -459,4 +551,50 @@ fn url_to_safe_filename(url: &str) -> String {
     }
 
     safe_name.trim_matches(|c| c == '.' || c == ' ').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_notes_get_ids_and_round_trip() {
+        let legacy =
+            "2024-01-01 10:00:00\nfirst\n\n---\n\n2024-01-02 11:00:00\nsecond\nline\n\n---\n\n";
+        let (notes, assigned) = parse_notes(legacy);
+        assert!(assigned);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].timestamp, "2024-01-01 10:00:00");
+        assert_eq!(notes[1].content, "second\nline");
+        assert_ne!(notes[0].id, notes[1].id);
+
+        let saved: String = notes.iter().map(note_block).collect();
+        let (reloaded, assigned) = parse_notes(&saved);
+        assert!(!assigned, "ids must survive a reload");
+        let ids = |n: &[Note]| n.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&reloaded), ids(&notes));
+        assert_eq!(reloaded[0].timestamp, notes[0].timestamp);
+        assert_eq!(reloaded[1].content, notes[1].content);
+    }
+
+    #[test]
+    fn ids_are_unique_hex() {
+        let ids: std::collections::HashSet<_> = (0..10_000).map(|_| new_id()).collect();
+        assert_eq!(ids.len(), 10_000);
+        assert!(ids
+            .iter()
+            .all(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())));
+    }
+
+    #[test]
+    fn upload_names_cannot_escape_attachments() {
+        assert_eq!(safe_upload_name("photo.png"), Some("photo.png"));
+        assert_eq!(safe_upload_name("../../.bashrc"), Some(".bashrc"));
+        assert_eq!(safe_upload_name("..\\..\\evil.exe"), Some("evil.exe"));
+        assert_eq!(safe_upload_name("C:evil.exe"), Some("evil.exe"));
+        assert_eq!(safe_upload_name("/etc/passwd"), Some("passwd"));
+        assert_eq!(safe_upload_name(".."), None);
+        assert_eq!(safe_upload_name("dir/"), None);
+        assert_eq!(safe_upload_name(""), None);
+    }
 }

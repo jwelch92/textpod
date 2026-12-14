@@ -151,12 +151,12 @@
                 const notes = await response.json();
                 notesDiv.innerHTML = notes
                     .filter(note => !searchQuery || note.content.toLowerCase().includes(searchQuery.toLowerCase()))
-                    .map((note, i) => `
+                    .map(note => `
                     <div class="note">
                         ${note.html}
                         <div class="noteMetadata">
                             <time datetime="${note.timestamp}">${note.timestamp}</time>
-                            [<a href="#" onclick="deleteNote(${i})">delete</a>]
+                            [<a href="#" onclick="deleteNote('${note.id}')">delete</a>]
                         </div>
                     </div>`)
                     .reverse() // TODO implement user-specified sorting (reverse chronological by default)
@@ -182,14 +182,14 @@
             }
         }
 
-        // deletes note with index `idx`
-        async function deleteNote(idx) {
+        // deletes the note with the given id
+        async function deleteNote(id) {
             event.preventDefault();
             if (!confirm('Are you sure you want to delete this note?')) {
                 return;
             }
 
-            deleteResponse = await fetch(`/notes/${idx}`, {
+            deleteResponse = await fetch(`/notes/${encodeURIComponent(id)}`, {
                 method: 'DELETE'
             });
 
