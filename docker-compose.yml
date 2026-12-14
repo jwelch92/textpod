@@ -1,9 +1,11 @@
 services:
-    textpod-docker:
-        image: freetonik/textpod:latest
+    textpod:
         build: .
+        image: textpod:latest
         ports:
-            - '8099:3000'
+            # localhost only: textpod has no login. Reach it with `tailscale serve --bg 8099`
+            # on the host, or change to '8099:3000' to open it to your network.
+            - '127.0.0.1:8099:3000'
         volumes:
             - './notes:/app/notes'
         container_name: textpod

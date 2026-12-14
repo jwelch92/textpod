@@ -30,7 +30,12 @@ brew tap freetonik/tap
 brew install textpod
 ```
 
-In order to download webpages, you need to have `monolith` installed. `cargo install monolith` or `brew install monolith` (macOS). See [monolith](https://github.com/Y2Z/monolith) for more details.
+Links starting with `+` are saved as a local copy using [monolith](https://github.com/Y2Z/monolith), from either of two places:
+
+- **Built in:** build with `cargo install --path . --features monolith` (or `mise run install --features monolith`). Nothing else to install, but the binary is larger.
+- **A `monolith` program on your PATH:** `cargo install monolith` or `brew install monolith`.
+
+If neither is available, `+` links are kept as plain links and the server logs that at startup.
 
 ## Usage
 
@@ -93,15 +98,20 @@ Attachments and saved web pages sync too. Each upload is stored in its own folde
 
 ## Docker
 
-Docker image is available at [Docker Hub](https://hub.docker.com/r/freetonik/textpod).
-E.g. run on port `8099`, mapping the `notes` directory (under current directory):
+The `Dockerfile` builds this repo's Textpod from source, with monolith built in. With Docker Compose, which keeps notes in `./notes` and serves on `127.0.0.1:8099`:
 
-```
-docker pull freetonik/textpod
-docker run --rm --name textpod -d -v $(pwd)/notes:/app -p 8099:3000 freetonik/textpod
+```sh
+docker compose up -d --build
 ```
 
-Or check out `docker-compose.yml`.
+Or by hand:
+
+```sh
+docker build -t textpod .
+docker run -d --name textpod -v "$(pwd)/notes:/app/notes" -p 127.0.0.1:8099:3000 textpod
+```
+
+Port `8099` is published on localhost only, because Textpod has no login: reach it with `tailscale serve --bg 8099` on the host (see [Tailscale](#remote-access-with-tailscale)). Set `TZ` (e.g. `-e TZ=Europe/Berlin`) for timestamps in your time zone.
 
 ## Build and run
 
