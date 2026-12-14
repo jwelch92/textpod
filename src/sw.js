@@ -13,7 +13,8 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
-    if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
+    // /sync/ is live data (the event stream never ends, so it can't be cached)
+    if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/sync/')) {
         return;
     }
     if (url.pathname.startsWith('/attachments/')) {

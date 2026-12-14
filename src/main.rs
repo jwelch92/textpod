@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::process::Command;
 use tokio::spawn;
+use tokio::sync::watch;
 use tower_http::services::ServeDir;
 use tracing::{error, info};
 
@@ -64,6 +65,16 @@ struct AppState {
     html: String,
     notes: Arc<Mutex<Vec<Note>>>,
     notes_file: PathBuf,
+    /// Goes up on every change to notes or attachments; /sync/events streams it
+    changes: Arc<watch::Sender<u64>>,
+    /// Becomes true at shutdown, so open event streams end instead of holding the server up
+    stopping: watch::Receiver<bool>,
+}
+
+impl AppState {
+    fn changed(&self) {
+        self.changes.send_modify(|version| *version += 1);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -137,10 +148,18 @@ async fn main() {
 
     let notes = Arc::new(Mutex::new(load_notes(&args.notes_file)));
 
+    // Start from the clock, so a restarted server never repeats a version a client has seen
+    let first_version = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let (stop, stopping) = watch::channel(false);
     let state = AppState {
         html,
         notes,
         notes_file: args.notes_file,
+        changes: Arc::new(watch::channel(first_version).0),
+        stopping,
     };
 
     if let Some(url) = args.sync {
@@ -191,6 +210,7 @@ async fn main() {
             get(get_note).put(update_note).delete(delete_note),
         )
         .route("/upload", post(upload_file))
+        .route("/sync/events", get(sync::events))
         .route("/sync/attachments", get(sync::list_attachments_handler))
         .route("/sync/attachments/*path", put(sync::put_attachment))
         .layer(DefaultBodyLimit::max(CONTENT_LENGTH_LIMIT))
@@ -205,7 +225,7 @@ async fn main() {
 
     if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
         if let Err(e) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(shutdown(stop))
             .await
         {
             error!("Server error: {}", e);
@@ -213,7 +233,7 @@ async fn main() {
     }
 }
 
-async fn shutdown() {
+async fn shutdown(stop: watch::Sender<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -235,6 +255,7 @@ async fn shutdown() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    let _ = stop.send(true);
 }
 
 /// Loads notes, giving an id to any note that lacks one (e.g. added by hand in an editor)
@@ -381,6 +402,8 @@ async fn update_note(
     write_notes(&state.notes_file, &updated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *notes = updated;
+    drop(notes);
+    state.changed();
 
     info!("Note updated: {}", id);
     Ok(Json(note))
@@ -402,6 +425,8 @@ async fn delete_note(
     write_notes(&state.notes_file, &remaining)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *notes = remaining;
+    drop(notes);
+    state.changed();
 
     info!("Note deleted: {}", id);
     Ok(StatusCode::NO_CONTENT)
@@ -489,6 +514,7 @@ async fn save_note(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         notes.push(note);
     }
+    state.changed();
 
     info!("Note created: {} ({})", timestamp, id);
 
@@ -498,16 +524,23 @@ async fn save_note(
                 let url = &link[1..];
                 let escaped_filename = url_to_safe_filename(url);
                 let filepath = format!("attachments/webpages/{}.html", escaped_filename);
+                // Download under a hidden .part name (which sync skips), so a half-written
+                // page is never synced or served; rename once complete
+                let partpath = format!("attachments/webpages/.{escaped_filename}.html.part");
 
                 info!("Downloading webpage: {}", url);
                 let result = Command::new("monolith")
-                    .args([url, "-o", &filepath])
+                    .args([url, "-o", &partpath])
                     .output()
                     .await;
 
-                if matches!(&result, Ok(out) if out.status.success()) {
+                if matches!(&result, Ok(out) if out.status.success())
+                    && fs::rename(&partpath, &filepath).is_ok()
+                {
+                    state.changed(); // a new attachment for sync to pick up
                     continue;
                 }
+                let _ = fs::remove_file(&partpath);
                 error!("Failed to download webpage: {}", url);
 
                 let mut notes = state.notes.lock().unwrap();
@@ -525,6 +558,8 @@ async fn save_note(
                     Ok(()) => *notes = updated,
                     Err(e) => error!("could not update notes file: {e}"),
                 }
+                drop(notes);
+                state.changed();
             }
         });
     }
@@ -533,7 +568,10 @@ async fn save_note(
 }
 
 // route POST /upload
-async fn upload_file(mut multipart: Multipart) -> Result<Json<String>, StatusCode> {
+async fn upload_file(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Json<String>, StatusCode> {
     // Only the first file field is used
     if let Some(field) = multipart
         .next_field()
@@ -557,6 +595,7 @@ async fn upload_file(mut multipart: Multipart) -> Result<Json<String>, StatusCod
         let path = dir.join(&name);
         fs::write(&path, data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+        state.changed();
         info!("File saved as {}", path.display());
         return Ok(Json(format!("/attachments/{folder}/{name}")));
     }
@@ -644,6 +683,8 @@ mod tests {
             html: String::new(),
             notes: Arc::new(Mutex::new(Vec::new())),
             notes_file: dir.join("notes.md"),
+            changes: Arc::new(watch::channel(0).0),
+            stopping: watch::channel(false).1,
         };
         let note = |id: &str, ts: Option<&str>| {
             Json(NewNote::WithId {

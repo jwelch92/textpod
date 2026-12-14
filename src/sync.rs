@@ -9,19 +9,31 @@
 //! side lacks is simply copied over. Nothing deletes attachments, so neither does sync.
 
 use crate::{new_id, parse_notes, write_notes, AppState, Note, TIMESTAMP_FORMAT};
-use axum::{body::Bytes, extract::Path as UrlPath, http::StatusCode, Json};
+use axum::{
+    body::Bytes,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    response::sse::{Event, KeepAlive, Sse},
+    Json,
+};
+use futures_util::Stream;
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
-use tracing::{error, info, warn};
+use tokio::sync::Notify;
+use tracing::{debug, error, info, warn};
 
 pub const ATTACHMENTS: &str = "attachments";
 
-const INTERVAL: Duration = Duration::from_secs(15);
+/// Rounds normally start the moment something changes (see `run`); this is the fallback
+/// for when the event stream is down.
+const INTERVAL: Duration = Duration::from_secs(60);
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -31,25 +43,110 @@ pub async fn run(state: AppState, remote: String) {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    info!("Syncing with {remote} every {}s", INTERVAL.as_secs());
+    info!("Syncing with {remote}");
+    let remote_changed = Arc::new(Notify::new());
+    listen_for_remote_changes(remote.clone(), remote_changed.clone());
+    let mut local_changes = state.changes.subscribe();
     loop {
-        let (state, remote, base_file, agent) = (
+        let (st, rem, base, ag) = (
             state.clone(),
             remote.clone(),
             base_file.clone(),
             agent.clone(),
         );
         // ureq is blocking, and the notes lock is a std Mutex: run the whole round off the async threads
-        let round =
-            tokio::task::spawn_blocking(move || sync_once(&state, &agent, &remote, &base_file));
+        let round = tokio::task::spawn_blocking(move || sync_once(&st, &ag, &rem, &base));
         match round.await {
             Ok(Ok(Some(summary))) => info!("Synced: {summary}"),
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => warn!("Sync failed, retrying in {}s: {e}", INTERVAL.as_secs()),
+            Ok(Err(e)) => warn!("Sync failed, will retry: {e}"),
             Err(e) => warn!("Sync round panicked: {e}"),
         }
-        tokio::time::sleep(INTERVAL).await;
+
+        // Notify, then pull: wait for any sign of a change, then run the same round again.
+        // What the round itself changed doesn't count.
+        local_changes.borrow_and_update();
+        let seen = file_stamp(&state.notes_file);
+        tokio::select! {
+            _ = remote_changed.notified() => {}
+            _ = local_changes.changed() => {}
+            _ = edited_by_hand(&state.notes_file, seen) => {}
+            _ = tokio::time::sleep(INTERVAL) => {}
+        }
     }
+}
+
+/// Size and modified time of a file, to notice edits made outside textpod
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Returns once the file looks different from `seen`. Checking once a second is cheaper and
+/// more reliable than a file watcher: many editors save by replacing the file.
+async fn edited_by_hand(path: &Path, seen: Option<(SystemTime, u64)>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if file_stamp(path) != seen {
+            return;
+        }
+    }
+}
+
+/// Follows the server's /sync/events on a background thread and wakes the sync loop
+/// whenever the server's change counter moves. Reconnects forever.
+fn listen_for_remote_changes(remote: String, wake: Arc<Notify>) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        // The server sends a keep-alive every 15s; silence for longer means the connection died
+        .timeout_per_read(Some(Duration::from_secs(45)))
+        .build()
+        .into();
+    std::thread::spawn(move || {
+        let mut last_version: Option<String> = None;
+        loop {
+            let mut follow = || -> Result<(), Error> {
+                let response = agent.get(format!("{remote}/sync/events")).call()?;
+                for line in BufReader::new(response.into_body().into_reader()).lines() {
+                    let line = line?;
+                    let Some(version) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let version = version.trim().to_string();
+                    // The first version after (re)connecting differs if anything changed meanwhile
+                    if last_version.as_ref().is_some_and(|last| *last != version) {
+                        wake.notify_one();
+                    }
+                    last_version = Some(version);
+                }
+                Ok(())
+            };
+            if let Err(e) = follow() {
+                debug!("Change stream from {remote} dropped: {e}");
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+// GET /sync/events: the change counter now and after every change, as server-sent events
+pub async fn events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let start = (state.changes.subscribe(), state.stopping.clone(), true);
+    let stream =
+        futures_util::stream::unfold(start, |(mut changes, mut stopping, first)| async move {
+            if !first {
+                tokio::select! {
+                    changed = changes.changed() => changed.ok()?,
+                    _ = stopping.wait_for(|stop| *stop) => return None,
+                }
+            }
+            let version = *changes.borrow_and_update();
+            let event = Event::default().data(version.to_string());
+            Some((Ok(event), (changes, stopping, false)))
+        });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// `notes.md` -> `.notes.md.synced`, next to it
@@ -102,17 +199,29 @@ fn sync_once(
     let mut notes = state.notes.lock().unwrap();
     if fs::read_to_string(&state.notes_file).unwrap_or_default() != local_text {
         // notes.md changed during this round; the next round picks that up
+        drop(notes);
+        if attachments > 0 {
+            state.changed();
+        }
         return Ok((attachments > 0).then(|| format!("copied {attachments} attachment(s)")));
     }
-    let pulled = plan.merged.len() != local.len()
-        || plan
-            .merged
-            .iter()
-            .zip(&local)
-            .any(|(m, l)| m.id != l.id || m.content != l.content);
-    write_notes(&state.notes_file, &plan.merged)?;
-    write_notes(base_file, &plan.merged)?;
-    *notes = plan.merged;
+    // Write only what changed: every write counts as a local change and wakes the loop
+    let pulled = !same_notes(&plan.merged, &local);
+    if pulled {
+        write_notes(&state.notes_file, &plan.merged)?;
+    }
+    if !same_notes(&plan.merged, &base) {
+        write_notes(base_file, &plan.merged)?;
+    }
+    // Memory can trail notes.md after a hand edit, even when nothing was pulled
+    let memory_changed = *notes != plan.merged;
+    if memory_changed {
+        *notes = plan.merged;
+    }
+    drop(notes);
+    if memory_changed || attachments > 0 {
+        state.changed();
+    }
 
     Ok(
         (pulled || !plan.push.is_empty() || attachments > 0).then(|| {
@@ -131,6 +240,13 @@ fn sync_once(
             )
         }),
     )
+}
+
+fn same_notes(a: &[Note], b: &[Note]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.id == b.id && a.content == b.content)
 }
 
 /// Copies attachments each side lacks to the other. Returns how many were copied.
@@ -176,7 +292,11 @@ pub async fn list_attachments_handler() -> Result<Json<Vec<String>>, StatusCode>
 }
 
 // PUT /sync/attachments/*path: stores a file another textpod has; never replaces one
-pub async fn put_attachment(UrlPath(rel): UrlPath<String>, body: Bytes) -> StatusCode {
+pub async fn put_attachment(
+    State(state): State<AppState>,
+    UrlPath(rel): UrlPath<String>,
+    body: Bytes,
+) -> StatusCode {
     let Some(path) = attachment_path(&rel) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -184,7 +304,10 @@ pub async fn put_attachment(UrlPath(rel): UrlPath<String>, body: Bytes) -> Statu
         return StatusCode::OK; // same path, same file: already here
     }
     match write_new_file(&path, |file| file.write_all(&body)) {
-        Ok(()) => StatusCode::CREATED,
+        Ok(()) => {
+            state.changed();
+            StatusCode::CREATED
+        }
         Err(e) => {
             error!("could not save attachment {rel}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR

@@ -71,7 +71,7 @@ Run Textpod on each machine where you want a local copy of your notes, pointed a
 textpod --sync https://<machine-name>.<tailnet-name>.ts.net
 ```
 
-Every 15 seconds the local `notes.md` and the server's are brought into step. Each note's id says which note is which, so edits made in the page and edits made to `notes.md` by hand both sync. If a note changed on both sides, both versions are kept as separate notes. If one side deleted a note the other edited, the edit is kept. The local copy works without the server and catches up when it's back. The last synced state is kept next to `notes.md` in `.notes.md.synced`.
+Changes go both ways within about a second: the server announces every change on a live event stream (`/sync/events`), and local changes are sent as soon as they're saved or, for edits made to `notes.md` by hand, within a second. If the stream is down, a full check still runs every minute. Open pages update live the same way. Each note's id says which note is which, so edits made in the page and edits made to `notes.md` by hand both sync. If a note changed on both sides, both versions are kept as separate notes. If one side deleted a note the other edited, the edit is kept. The local copy works without the server and catches up when it's back. The last synced state is kept next to `notes.md` in `.notes.md.synced`.
 
 Attachments and saved web pages sync too. Each upload is stored in its own folder (`attachments/<random>/<file name>`) so uploads from different machines never collide; attachments are never deleted, by sync or otherwise.
 

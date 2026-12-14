@@ -160,6 +160,17 @@
         // Coming back on the tailnet doesn't always fire 'online', so retry while changes wait
         setInterval(() => loadOutbox().length && flush(), 30000);
 
+        // The server announces a new version number whenever anything changes (another device,
+        // a synced desktop). A different number than last seen means: send ours, show theirs.
+        // EventSource reconnects by itself, and the first number after reconnecting also counts.
+        let seenVersion = null;
+        new EventSource('/sync/events').onmessage = (event) => {
+            if (seenVersion !== null && event.data !== seenVersion) {
+                flush();
+            }
+            seenVersion = event.data;
+        };
+
         // Every change goes into an outbox first, so it survives being offline or a closed tab,
         // and flush() sends the outbox in order. Each change carries the note's id, so sending
         // one twice (two tabs, a lost response) is harmless.
